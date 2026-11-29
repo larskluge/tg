@@ -168,7 +168,7 @@ and escapes nothing: it hands the raw string to TDLib.
 
 ## Deploy
 
-the server runs `telegram.service`, a podman quadlet on `ghcr.io/larskluge/tg:latest` with
+The server runs `telegram.service`, a podman quadlet on `ghcr.io/larskluge/tg:latest` with
 `AutoUpdate=registry`, socket shared via the `tg-ipc` volume. The daemon is live and approvals,
 hermes and mycelium talk to it.
 
