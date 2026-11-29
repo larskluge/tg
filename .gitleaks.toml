@@ -1,0 +1,11 @@
+# gitleaks: the defaults, but for the two placeholders the docs show.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Documentation placeholders, not credentials"
+regexTarget = "match"
+regexes = [
+  '''TG_API_HASH=0123456789abcdef0123456789abcdef''',
+  '''123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11''',
+]
