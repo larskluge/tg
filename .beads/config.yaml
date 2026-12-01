@@ -74,7 +74,8 @@
 audit:
     enabled: false
 sync:
-    remote: "git+ssh://beads/~/beads-remotes/tg.git"
+    remote: "git+ssh://beads/~/repos/tg.git"
+# remote: "git+ssh://beads/~/beads-remotes/tg.git"
 dolt:
     auto-push-interval: 1ms
     auto-push: true
