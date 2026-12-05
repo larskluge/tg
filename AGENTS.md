@@ -224,8 +224,8 @@ again to continue the prompts.
 ```bash
 tg auth
 TG_API_ID=123456 TG_API_HASH=0123456789abcdef0123456789abcdef TG_PHONE=+1234567890 tg auth
-tg chats [--limit 50] [--json]
-tg groups [--limit 50]
+tg chats [--limit 50 | --all] [--json]   # --all: Main and Archive, no cap, `archived` per row
+tg groups [--limit 50 | --all]
 tg unread
 tg send "John Doe" -m "Hello!"
 tg send --id 123456789 -m "Hello!"

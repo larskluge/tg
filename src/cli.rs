@@ -132,6 +132,10 @@ pub struct ChatsArgs {
     /// Maximum number of chats to list
     #[arg(long, default_value = "50")]
     pub limit: i32,
+
+    /// List every private chat, Main and Archive, with no limit (`archived` on each row in --json)
+    #[arg(long, conflicts_with = "limit")]
+    pub all: bool,
 }
 
 #[derive(Parser, Debug)]
@@ -139,6 +143,10 @@ pub struct GroupsArgs {
     /// Maximum number of groups to list
     #[arg(long, default_value = "50")]
     pub limit: i32,
+
+    /// List every group and channel, Main and Archive, with no limit (`archived` on each row in --json)
+    #[arg(long, conflicts_with = "limit")]
+    pub all: bool,
 }
 
 #[derive(Parser, Debug)]
@@ -425,9 +433,25 @@ mod tests {
         match cli.command {
             Command::Chats(args) => {
                 assert_eq!(args.limit, 50);
+                assert!(!args.all);
             }
             _ => panic!("Expected Chats command"),
         }
+    }
+
+    #[test]
+    fn parse_chats_all() {
+        let cli = Cli::parse_from(["tg", "chats", "--all"]);
+        match cli.command {
+            Command::Chats(args) => assert!(args.all),
+            _ => panic!("Expected Chats command"),
+        }
+    }
+
+    #[test]
+    fn parse_chats_all_refuses_a_limit() {
+        let err = Cli::try_parse_from(["tg", "chats", "--all", "--limit", "5"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]
@@ -447,9 +471,21 @@ mod tests {
         match cli.command {
             Command::Groups(args) => {
                 assert_eq!(args.limit, 25);
+                assert!(!args.all);
             }
             _ => panic!("Expected Groups command"),
         }
+    }
+
+    #[test]
+    fn parse_groups_all() {
+        let cli = Cli::parse_from(["tg", "groups", "--all"]);
+        match cli.command {
+            Command::Groups(args) => assert!(args.all),
+            _ => panic!("Expected Groups command"),
+        }
+        let err = Cli::try_parse_from(["tg", "groups", "--limit", "5", "--all"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]

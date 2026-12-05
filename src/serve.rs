@@ -392,6 +392,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dispatch_chats_and_groups_with_all_list_archive_too() {
+        let client = MockClient::default();
+        let marks = |res: ResponseEnvelope| -> Vec<(i64, bool)> {
+            assert!(res.ok, "{:?}", res.error);
+            res.result
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    (
+                        row["id"].as_i64().unwrap(),
+                        row["archived"].as_bool().unwrap(),
+                    )
+                })
+                .collect()
+        };
+
+        let chats = dispatch(&client, req("4", "chats", json!({"all": true, "limit": 1}))).await;
+        assert_eq!(marks(chats), vec![(1, false), (2, false), (3, true)]);
+        let groups = dispatch(&client, req("5", "groups", json!({"all": true}))).await;
+        assert_eq!(
+            marks(groups),
+            vec![(100, false), (-1001234567890, false), (101, true)]
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_chats_without_all_answers_as_before() {
+        let client = MockClient::default();
+        let res = dispatch(&client, req("6", "chats", json!({"limit": 1}))).await;
+        assert!(res.ok, "{:?}", res.error);
+        assert_eq!(
+            res.result.unwrap(),
+            json!([{"id": 1, "name": "John Doe", "is_bot": false, "is_channel": false, "unread_count": 2, "last_message": "Hello!"}])
+        );
+    }
+
+    #[tokio::test]
     async fn dispatch_unknown_command_returns_error() {
         let client = MockClient::default();
         let res = dispatch(&client, req("3", "nope", serde_json::Value::Null)).await;

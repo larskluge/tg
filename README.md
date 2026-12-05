@@ -78,8 +78,8 @@ The token can also be set via `TG_BOT_TOKEN`. Bot credentials (username, ID, tok
 
 ```bash
 # List chats
-tg chats [--limit 50] [--json]
-tg groups [--limit 50]
+tg chats [--limit 50 | --all] [--json]
+tg groups [--limit 50 | --all]
 tg unread
 
 # Read messages
@@ -802,6 +802,31 @@ Each chat from `tg chats --json`, `tg groups --json`, `tg unread --json` and the
 - **A `tg serve` older than 0.13.0 leaves the key out.** `tg`'s own CLI reads a missing key as
   `false`, so `tg groups --json` through such a server prints `false` for a channel too: check
   the server's `tg --version` before relying on it.
+
+### Every chat: `--all` (since 0.22.0)
+
+`tg chats --all` and `tg groups --all`, and the server's `chats`/`groups` with `"all": true`,
+list every chat of their kind: the Main list and the Archive, with no limit. Each row then
+carries `archived`:
+
+```json
+{"id": 42, "name": "Old Classmate", "is_bot": false, "is_channel": false, "unread_count": 0, "archived": true}
+```
+
+- **`true` for a chat in the Archive, `false` for one in Main.** Main's rows come first, in
+  Telegram's order, then the Archive's. A chat folder holds only chats of these two lists, so
+  this is every chat the account has. A chat in both (Telegram allows neither) is listed once,
+  as Main's.
+- **Only `all` sets the key.** Without it, `chats` and `groups` answer as they always have:
+  Main's first `limit` rows (default 50), no `archived`. `unread` has no `all`.
+- **`all` ignores `limit`.** The CLI refuses the two together; the server reads `limit` only
+  without `all`.
+- **Both lists are loaded whole first**: from Telegram the first time in a server session, the
+  server's other requests waiting meanwhile, and from TDLib's memory after that. A chat a list
+  names that cannot be read fails the request rather than leaving its row out.
+- **A `tg serve` older than 0.22.0 ignores `all`**: it answers Main's first `limit` rows with no
+  `archived`. Check the server's `tg --version` before relying on it.
+- The table and plain-text output do not show `archived`.
 
 ### A message's `text`, and its caption
 

@@ -12,8 +12,8 @@ moves to another TDLib.
 - [history.md](history.md): `getChatHistory`'s quirk and offsets, walking forward
   (`sync --oldest-first`), `getChatMessageByDate`'s direction, and a deleted private chat
   (`sync --report-deleted`).
-- [chats.md](chats.md): a channel is a supergroup with `is_channel`; deleting a private chat
-  (`delete_chat`).
+- [chats.md](chats.md): a channel is a supergroup with `is_channel`; listing every chat
+  (`--all`); deleting a private chat (`delete_chat`).
 - [messages.md](messages.md): a message's `text` and its caption, its `marks`, a shared
   contact's usernames, and `reply_to`.
 - [sending.md](sending.md): TDLib's HTML and MarkdownV2 parse modes, an explicit `null`,

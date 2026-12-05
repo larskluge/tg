@@ -103,14 +103,34 @@ fn boundary_from_probe(probe_id: Option<i64>) -> BoundaryResult {
     }
 }
 
+/// Which of the account's chats `chats` and `groups` list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatScope {
+    /// The Main list from its top, at most `limit` rows, with no `archived`
+    /// on them: what the two have always answered.
+    Main { limit: i32 },
+    /// Every chat of Main and Archive, each once, Main's first, both lists
+    /// loaded whole from TDLib, `archived` on every row. A folder holds only
+    /// chats of these two, so this is every chat the account has.
+    All,
+}
+
+impl ChatScope {
+    /// The scope a request's `all` and `limit` ask for: `limit` counts only
+    /// without `all`.
+    pub fn of(all: bool, limit: i32) -> Self {
+        if all { Self::All } else { Self::Main { limit } }
+    }
+}
+
 #[async_trait]
 pub trait TelegramClient: Send + Sync {
     async fn authenticate(&mut self) -> Result<()>;
 
     async fn is_authenticated(&self) -> bool;
 
-    async fn get_chats(&self, limit: i32) -> Result<Vec<ChatInfo>>;
-    async fn get_groups(&self, limit: i32) -> Result<Vec<ChatInfo>>;
+    async fn get_chats(&self, scope: ChatScope) -> Result<Vec<ChatInfo>>;
+    async fn get_groups(&self, scope: ChatScope) -> Result<Vec<ChatInfo>>;
     async fn get_unread_chats(&self, limit: i32) -> Result<Vec<ChatInfo>>;
 
     async fn search_contacts(&self, query: &str) -> Result<Vec<ContactInfo>>;
@@ -1174,11 +1194,11 @@ impl TdLibClient {
             .ok_or_else(|| TgError::Other("Client not started".to_string()))
     }
 
-    async fn collect_filtered_chats<F>(&self, limit: i32, filter: F) -> Result<Vec<ChatInfo>>
+    async fn collect_chats<F>(&self, scope: ChatScope, filter: F) -> Result<Vec<ChatInfo>>
     where
         F: Fn(&ChatSnapshot) -> bool,
     {
-        collect_filtered_chats_from_source(self, limit, filter).await
+        collect_chats_from_source(self, scope, filter).await
     }
 }
 
@@ -1239,13 +1259,51 @@ impl ChatSnapshot {
             is_channel: self.chat_type == ChatTypeKind::Channel,
             unread_count: self.unread_count,
             last_message: self.last_message.clone(),
+            archived: None,
         }
     }
 }
 
+/// The two chat lists every chat of the account is in; a folder holds only
+/// chats of these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChatListKind {
+    Main,
+    Archive,
+}
+
+impl ChatListKind {
+    /// Both lists, in the order a listing of every chat reads them.
+    const BOTH: [Self; 2] = [Self::Main, Self::Archive];
+
+    fn tdlib(self) -> tdlib_rs::enums::ChatList {
+        match self {
+            Self::Main => tdlib_rs::enums::ChatList::Main,
+            Self::Archive => tdlib_rs::enums::ChatList::Archive,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Main => "Main",
+            Self::Archive => "Archive",
+        }
+    }
+}
+
+/// How many chats one `loadChats` asks for: TDLib takes at most 100 a call.
+const LOAD_CHATS_PAGE: i32 = 100;
+
+/// How many `loadChats` calls a list may take before its load counts as
+/// stuck: 100,000 chats, far past any account's.
+const MAX_LOAD_CHATS_CALLS: usize = 1000;
+
 #[async_trait]
 trait ChatDataSource {
+    /// Main's first `limit` chats, as far as TDLib has loaded them.
     async fn fetch_chat_ids(&self, limit: i32) -> Result<Vec<i64>>;
+    /// Every chat of `list`, in its order, the list loaded whole first.
+    async fn fetch_whole_list(&self, list: ChatListKind) -> Result<Vec<i64>>;
     async fn fetch_chat_snapshot(&self, chat_id: i64) -> Result<ChatSnapshot>;
 }
 
@@ -1257,6 +1315,38 @@ impl ChatDataSource for TdLibClient {
             .await
             .map_err(|e| TgError::TdLib(e.message))?;
         Ok(unwrap_chats(chats_enum).chat_ids)
+    }
+
+    /// `loadChats` until TDLib answers 404, its word for a list loaded whole
+    /// (`Requests.cpp`, `on_request(loadChats)`; `load_dialog_list`), then
+    /// `getChats` with no cap, which answers from what is loaded.
+    async fn fetch_whole_list(&self, list: ChatListKind) -> Result<Vec<i64>> {
+        let client_id = self.get_client_id().await?;
+        for _ in 0..MAX_LOAD_CHATS_CALLS {
+            match tdlib_rs::functions::load_chats(Some(list.tdlib()), LOAD_CHATS_PAGE, client_id)
+                .await
+            {
+                Ok(()) => continue,
+                Err(e) if e.code == 404 => {
+                    let chats =
+                        tdlib_rs::functions::get_chats(Some(list.tdlib()), i32::MAX, client_id)
+                            .await
+                            .map_err(|e| TgError::TdLib(e.message))?;
+                    return Ok(unwrap_chats(chats).chat_ids);
+                }
+                Err(e) => {
+                    return Err(TgError::TdLib(format!(
+                        "loading the {} chat list: {}",
+                        list.name(),
+                        e.message
+                    )));
+                }
+            }
+        }
+        Err(TgError::Other(format!(
+            "the {} chat list was still not loaded whole after {MAX_LOAD_CHATS_CALLS} loadChats calls",
+            list.name()
+        )))
     }
 
     async fn fetch_chat_snapshot(&self, chat_id: i64) -> Result<ChatSnapshot> {
@@ -1426,13 +1516,11 @@ impl reaction_poll::PollSource for TdLibClient {
     async fn poll_chat_ids(&self) -> Result<Vec<i64>> {
         let client_id = self.get_client_id().await?;
         let mut ids = Vec::new();
-        for list in [
-            tdlib_rs::enums::ChatList::Main,
-            tdlib_rs::enums::ChatList::Archive,
-        ] {
-            let chats = tdlib_rs::functions::get_chats(Some(list), POLL_CHAT_LIMIT, client_id)
-                .await
-                .map_err(|e| TgError::TdLib(e.message))?;
+        for list in ChatListKind::BOTH {
+            let chats =
+                tdlib_rs::functions::get_chats(Some(list.tdlib()), POLL_CHAT_LIMIT, client_id)
+                    .await
+                    .map_err(|e| TgError::TdLib(e.message))?;
             ids.extend(unwrap_chats(chats).chat_ids);
         }
         Ok(ids)
@@ -1498,6 +1586,55 @@ impl reaction_poll::PollSource for TdLibClient {
             .await
             .map_err(|e| TgError::TdLib(e.message))
     }
+}
+
+/// The chats of `scope` that `filter` keeps.
+async fn collect_chats_from_source<S, F>(
+    source: &S,
+    scope: ChatScope,
+    filter: F,
+) -> Result<Vec<ChatInfo>>
+where
+    S: ChatDataSource,
+    F: Fn(&ChatSnapshot) -> bool,
+{
+    match scope {
+        ChatScope::Main { limit } => {
+            collect_filtered_chats_from_source(source, limit, filter).await
+        }
+        ChatScope::All => collect_every_chat_from_source(source, filter).await,
+    }
+}
+
+/// Every chat of Main and Archive that `filter` keeps, each once: a chat in
+/// both lists is Main's. A chat a list names that cannot be read fails the
+/// whole listing, since a row left out would read as a chat that is not there.
+async fn collect_every_chat_from_source<S, F>(source: &S, filter: F) -> Result<Vec<ChatInfo>>
+where
+    S: ChatDataSource,
+    F: Fn(&ChatSnapshot) -> bool,
+{
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    for list in ChatListKind::BOTH {
+        for chat_id in source.fetch_whole_list(list).await? {
+            if !seen.insert(chat_id) {
+                continue;
+            }
+            let chat = source.fetch_chat_snapshot(chat_id).await.map_err(|e| {
+                TgError::Other(format!(
+                    "chat {chat_id} of the {} list could not be read: {e}",
+                    list.name()
+                ))
+            })?;
+            if filter(&chat) {
+                let mut row = chat.to_chat_info();
+                row.archived = Some(list == ChatListKind::Archive);
+                result.push(row);
+            }
+        }
+    }
+    Ok(result)
 }
 
 async fn collect_filtered_chats_from_source<S, F>(
@@ -3534,16 +3671,16 @@ impl TelegramClient for TdLibClient {
         *self.authenticated.lock().await
     }
 
-    async fn get_chats(&self, limit: i32) -> Result<Vec<ChatInfo>> {
-        self.collect_filtered_chats(limit, is_private_chat).await
+    async fn get_chats(&self, scope: ChatScope) -> Result<Vec<ChatInfo>> {
+        self.collect_chats(scope, is_private_chat).await
     }
 
-    async fn get_groups(&self, limit: i32) -> Result<Vec<ChatInfo>> {
-        self.collect_filtered_chats(limit, is_group_chat).await
+    async fn get_groups(&self, scope: ChatScope) -> Result<Vec<ChatInfo>> {
+        self.collect_chats(scope, is_group_chat).await
     }
 
     async fn get_unread_chats(&self, limit: i32) -> Result<Vec<ChatInfo>> {
-        self.collect_filtered_chats(limit, |chat| chat.unread_count > 0)
+        self.collect_chats(ChatScope::Main { limit }, |chat| chat.unread_count > 0)
             .await
     }
 
@@ -4509,8 +4646,12 @@ pub mod mock {
         pub authenticated: std::sync::Mutex<bool>,
         pub phone_sent: std::sync::Mutex<bool>,
         pub auth_state: std::sync::Mutex<AuthState>,
+        /// Main's private chats and groups.
         pub chats: Vec<ChatInfo>,
         pub groups: Vec<ChatInfo>,
+        /// Archive's, which only `ChatScope::All` lists.
+        pub archived_chats: Vec<ChatInfo>,
+        pub archived_groups: Vec<ChatInfo>,
         pub contacts: Vec<ContactInfo>,
         pub messages: Vec<MessageInfo>,
         pub inaccessible_chat_ids: Vec<i64>,
@@ -4586,6 +4727,23 @@ pub mod mock {
         pub get_message_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
+    /// What the mock lists for `scope`: Main's rows as given, or both lists'
+    /// with `archived` on each, as `TdLibClient` lists them.
+    fn listed(main: &[ChatInfo], archive: &[ChatInfo], scope: ChatScope) -> Vec<ChatInfo> {
+        match scope {
+            ChatScope::Main { limit } => main.iter().take(limit as usize).cloned().collect(),
+            ChatScope::All => main
+                .iter()
+                .map(|c| (c, false))
+                .chain(archive.iter().map(|c| (c, true)))
+                .map(|(c, archived)| ChatInfo {
+                    archived: Some(archived),
+                    ..c.clone()
+                })
+                .collect(),
+        }
+    }
+
     /// One recorded media send: `(chat_id, caption, parse_mode, files)`.
     pub type MediaSendRecord = (i64, String, Option<ParseMode>, Vec<MediaFile>);
 
@@ -4646,6 +4804,7 @@ pub mod mock {
                         is_channel: false,
                         unread_count: 2,
                         last_message: Some("Hello!".to_string()),
+                        archived: None,
                     },
                     ChatInfo {
                         id: 2,
@@ -4654,6 +4813,7 @@ pub mod mock {
                         is_channel: false,
                         unread_count: 0,
                         last_message: None,
+                        archived: None,
                     },
                 ],
                 groups: vec![
@@ -4664,6 +4824,7 @@ pub mod mock {
                         is_channel: false,
                         unread_count: 5,
                         last_message: Some("See you tomorrow".to_string()),
+                        archived: None,
                     },
                     // Read, so `unread` lists the same chats with or without it.
                     ChatInfo {
@@ -4673,8 +4834,27 @@ pub mod mock {
                         is_channel: true,
                         unread_count: 0,
                         last_message: Some("Road works on Mill Lane".to_string()),
+                        archived: None,
                     },
                 ],
+                archived_chats: vec![ChatInfo {
+                    id: 3,
+                    name: "Old Classmate".to_string(),
+                    is_bot: Some(false),
+                    is_channel: false,
+                    unread_count: 0,
+                    last_message: Some("Long time no see".to_string()),
+                    archived: Some(true),
+                }],
+                archived_groups: vec![ChatInfo {
+                    id: 101,
+                    name: "Book Club 2019".to_string(),
+                    is_bot: None,
+                    is_channel: false,
+                    unread_count: 0,
+                    last_message: None,
+                    archived: Some(true),
+                }],
                 contacts: vec![
                     ContactInfo {
                         id: 1,
@@ -4799,12 +4979,12 @@ pub mod mock {
             *self.authenticated.lock().unwrap()
         }
 
-        async fn get_chats(&self, limit: i32) -> Result<Vec<ChatInfo>> {
-            Ok(self.chats.iter().take(limit as usize).cloned().collect())
+        async fn get_chats(&self, scope: ChatScope) -> Result<Vec<ChatInfo>> {
+            Ok(listed(&self.chats, &self.archived_chats, scope))
         }
 
-        async fn get_groups(&self, limit: i32) -> Result<Vec<ChatInfo>> {
-            Ok(self.groups.iter().take(limit as usize).cloned().collect())
+        async fn get_groups(&self, scope: ChatScope) -> Result<Vec<ChatInfo>> {
+            Ok(listed(&self.groups, &self.archived_groups, scope))
         }
 
         async fn get_unread_chats(&self, limit: i32) -> Result<Vec<ChatInfo>> {
@@ -6407,8 +6587,11 @@ mod tests {
         assert!(!files_match_sha256(&first, &third).unwrap());
     }
 
+    /// Main's chats in `chat_ids`, Archive's in `archive_ids`, each in its
+    /// list's order, as TDLib holds them once both are loaded whole.
     struct TestChatSource {
         chat_ids: Vec<i64>,
+        archive_ids: Vec<i64>,
         chats: HashMap<i64, ChatSnapshot>,
     }
 
@@ -6420,6 +6603,13 @@ mod tests {
             }
             let take = limit as usize;
             Ok(self.chat_ids.iter().cloned().take(take).collect())
+        }
+
+        async fn fetch_whole_list(&self, list: ChatListKind) -> Result<Vec<i64>> {
+            Ok(match list {
+                ChatListKind::Main => self.chat_ids.clone(),
+                ChatListKind::Archive => self.archive_ids.clone(),
+            })
         }
 
         async fn fetch_chat_snapshot(&self, chat_id: i64) -> Result<ChatSnapshot> {
@@ -6458,7 +6648,11 @@ mod tests {
         chats.insert(6, chat_snapshot(6, "Group C", 0, ChatTypeKind::BasicGroup));
         chats.insert(7, chat_snapshot(7, "Group D", 0, ChatTypeKind::Supergroup));
 
-        let source = TestChatSource { chat_ids, chats };
+        let source = TestChatSource {
+            chat_ids,
+            archive_ids: Vec::new(),
+            chats,
+        };
         let result = collect_filtered_chats_from_source(&source, 3, is_private_chat)
             .await
             .unwrap();
@@ -6478,6 +6672,7 @@ mod tests {
         chats.insert(4, chat_snapshot(4, "Alice", 1, ChatTypeKind::Private));
         TestChatSource {
             chat_ids: vec![1, 2, 3, 4],
+            archive_ids: Vec::new(),
             chats,
         }
     }
@@ -6531,7 +6726,11 @@ mod tests {
             chat_snapshot(13, "Unread B", 1, ChatTypeKind::Supergroup),
         );
 
-        let source = TestChatSource { chat_ids, chats };
+        let source = TestChatSource {
+            chat_ids,
+            archive_ids: Vec::new(),
+            chats,
+        };
         let result = collect_filtered_chats_from_source(&source, 5, |chat| chat.unread_count > 0)
             .await
             .unwrap();
@@ -6544,6 +6743,7 @@ mod tests {
     async fn collect_filtered_chats_handles_zero_limit() {
         let source = TestChatSource {
             chat_ids: vec![1, 2, 3],
+            archive_ids: Vec::new(),
             chats: HashMap::new(),
         };
 
@@ -6551,6 +6751,106 @@ mod tests {
             .await
             .unwrap();
         assert!(result.is_empty());
+    }
+
+    /// 60 private chats and two groups in Main, three private chats and a
+    /// group in Archive, and chat 7 in both lists (TDLib allows it in
+    /// neither; the listing guards anyway).
+    fn main_and_archive() -> TestChatSource {
+        let mut chats = HashMap::new();
+        let mut chat_ids = Vec::new();
+        for id in 1..=60 {
+            chats.insert(
+                id,
+                chat_snapshot(id, &format!("Friend {id}"), 0, ChatTypeKind::Private),
+            );
+            chat_ids.push(id);
+        }
+        chats.insert(
+            -100,
+            chat_snapshot(-100, "Climbing Club", 0, ChatTypeKind::Supergroup),
+        );
+        chats.insert(
+            -101,
+            chat_snapshot(-101, "Harbor News", 0, ChatTypeKind::Channel),
+        );
+        chat_ids.extend([-100, -101]);
+        for id in 201..=203 {
+            chats.insert(
+                id,
+                chat_snapshot(id, &format!("Old Friend {id}"), 0, ChatTypeKind::Private),
+            );
+        }
+        chats.insert(
+            -200,
+            chat_snapshot(-200, "Class of 2009", 0, ChatTypeKind::BasicGroup),
+        );
+        TestChatSource {
+            chat_ids,
+            archive_ids: vec![201, 7, -200, 202, 203],
+            chats,
+        }
+    }
+
+    fn list_marks(chats: &[ChatInfo]) -> Vec<(i64, Option<bool>)> {
+        chats.iter().map(|c| (c.id, c.archived)).collect()
+    }
+
+    #[tokio::test]
+    async fn every_chat_lists_main_then_archive_each_once_with_no_cap() {
+        let source = main_and_archive();
+        let result = collect_chats_from_source(&source, ChatScope::All, is_private_chat)
+            .await
+            .unwrap();
+
+        let mut expected: Vec<(i64, Option<bool>)> = (1..=60).map(|id| (id, Some(false))).collect();
+        expected.extend([(201, Some(true)), (202, Some(true)), (203, Some(true))]);
+        assert_eq!(list_marks(&result), expected);
+        assert!(result.len() > 50);
+    }
+
+    #[tokio::test]
+    async fn every_group_lists_main_then_archive_with_where_each_lives() {
+        let source = main_and_archive();
+        let result = collect_chats_from_source(&source, ChatScope::All, is_group_chat)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            list_marks(&result),
+            vec![(-100, Some(false)), (-101, Some(false)), (-200, Some(true))]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_main_listing_answers_as_before() {
+        let source = main_and_archive();
+        let result =
+            collect_chats_from_source(&source, ChatScope::Main { limit: 50 }, is_private_chat)
+                .await
+                .unwrap();
+
+        assert_eq!(
+            result.iter().map(|c| c.id).collect::<Vec<_>>(),
+            (1..=50).collect::<Vec<_>>()
+        );
+        assert!(result.iter().all(|c| c.archived.is_none()));
+        let row = serde_json::to_value(&result[0]).unwrap();
+        assert!(row.get("archived").is_none(), "{row}");
+    }
+
+    #[tokio::test]
+    async fn every_chat_names_a_chat_it_cannot_read() {
+        let mut source = main_and_archive();
+        source.chats.remove(&202);
+        let err = collect_chats_from_source(&source, ChatScope::All, is_private_chat)
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string().contains("chat 202 of the Archive list"),
+            "{err}"
+        );
     }
 
     // --- collect_messages_paginated tests ---

@@ -74,6 +74,11 @@ pub struct ChatInfo {
     pub unread_count: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_message: Option<String>,
+    /// Which list the chat is in: `true` for Archive, `false` for Main. Only
+    /// a listing of every chat (`chats`/`groups` with `all`) says; every
+    /// other row leaves the key out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
 }
 
 impl PlainText for ChatInfo {
@@ -1141,6 +1146,7 @@ mod tests {
             is_channel: false,
             unread_count: 0,
             last_message: None,
+            archived: None,
         };
         let text = chat.to_plain_text();
         assert!(text.contains("123456789"));
@@ -1156,6 +1162,7 @@ mod tests {
             is_channel: false,
             unread_count: 5,
             last_message: None,
+            archived: None,
         };
         let text = chat.to_plain_text();
         assert!(text.contains("123456789"));
@@ -1172,6 +1179,7 @@ mod tests {
             is_channel: false,
             unread_count: 5,
             last_message: Some("Hello".to_string()),
+            archived: None,
         };
         let json = serde_json::to_string(&chat).unwrap();
         assert!(json.contains("\"id\":123456789"));
@@ -1190,11 +1198,34 @@ mod tests {
             is_channel: true,
             unread_count: 3,
             last_message: Some("Road works on Mill Lane".to_string()),
+            archived: None,
         };
         assert_eq!(
             serde_json::to_string(&chat).unwrap(),
             r#"{"id":-1001234567890,"name":"Town Feed","is_bot":null,"is_channel":true,"unread_count":3,"last_message":"Road works on Mill Lane"}"#
         );
+    }
+
+    #[test]
+    fn chat_info_json_says_where_a_listed_chat_lives() {
+        let chat = ChatInfo {
+            id: 42,
+            name: "Old Classmate".to_string(),
+            is_bot: Some(false),
+            is_channel: false,
+            unread_count: 0,
+            last_message: None,
+            archived: Some(true),
+        };
+        assert_eq!(
+            serde_json::to_string(&chat).unwrap(),
+            r#"{"id":42,"name":"Old Classmate","is_bot":false,"is_channel":false,"unread_count":0,"archived":true}"#
+        );
+        let older: ChatInfo = serde_json::from_str(
+            r#"{"id":42,"name":"Old Classmate","is_bot":false,"is_channel":false,"unread_count":0}"#,
+        )
+        .unwrap();
+        assert_eq!(older.archived, None);
     }
 
     #[test]
@@ -1206,6 +1237,7 @@ mod tests {
             is_channel: false,
             unread_count: 0,
             last_message: None,
+            archived: None,
         };
         let json = serde_json::to_string(&chat).unwrap();
         assert!(!json.contains("last_message"));

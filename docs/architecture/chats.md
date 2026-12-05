@@ -1,6 +1,6 @@
 # Chats
 
-What a chat row says and how a one-to-one chat is deleted. The rules every change keeps are in
+What a chat row says, how every chat is listed, and how a one-to-one chat is deleted. The rules every change keeps are in
 [AGENTS.md](../../AGENTS.md); this file is how it works as built.
 
 **A channel is a supergroup with `is_channel` (`is_channel` on every chat row, since 0.13.0):**
@@ -24,6 +24,33 @@ pins, not measured: no test and no agent lists a real account's chats.
   when it is `false` or absent. Taking channels out of `groups`, or giving them a command of
   their own, would end that discovery. There is no filter flag, and the table and plain-text
   output do not show the key.
+
+**Listing every chat (`chats`/`groups` with `all`, since 0.22.0):** for Mycelium, which
+discovers chats only through these two and needs the account's whole history. The contract is in
+`README.md` → *Every chat*. Read from TDLib's source at `11e254af` (1.8.61; `td/telegram/…`), not
+measured on a real account's chats.
+
+- **Main and Archive are every chat.** A chat sits in folder 0 (`chatListMain`) or 1
+  (`chatListArchive`); a chat folder (`chatListFolder`) is a filter over those, so `all` reads the
+  two and nothing else. `ChatListKind::BOTH` names the pair, which the reaction poll reads too.
+- **`getChats` alone can stop short.** `get_dialogs_from_list` (`MessagesManager.cpp:13722`) loads
+  more until it holds `limit` chats or the list is whole, but gives up after five loads that bring
+  nothing new (`GetDialogsTask::retry_count`) and answers with what it has.
+- **So the list is loaded whole first.** `fetch_whole_list` calls `loadChats` (at most 100 a call,
+  `LoadChatsRequest`) until TDLib answers 404 "Not Found": the null result `on_request(loadChats)`
+  (`Requests.cpp:3087`) gives once the list's last date is `MAX_DIALOG_DATE`, which
+  `Td::send_result` turns into 404, or `load_dialog_list`'s "nothing to load". Then `getChats` with
+  `i32::MAX` answers from memory. A thousand calls (100,000 chats) without that 404 is an error.
+  Any other error ends the listing with the list named.
+- **Each chat once, Main's first.** A chat has one folder, so it cannot be in both lists; a seen
+  set guards anyway, and the first list read wins. `archived` is the list a row was read from,
+  set only here (`Option`, left out of every other row), so the default listing's rows are
+  byte-identical to what they were.
+- **A row it cannot read fails the listing**, its chat id and list named, where the capped
+  listing (`collect_filtered_chats_from_source`) skips it: a row missing from "every chat" would
+  read as a chat that is not there.
+- **The capped listing is unchanged**: `getChats` on Main with the limit doubled until enough rows
+  pass the filter. `unread` stays on it.
 
 **Deleting a private chat (`delete_chat`, since 0.17.0):** for Tavola's Delete
 (`docs/specs/2026-10-22-delete-conversation-design.md` in tavola, through Postmaster's

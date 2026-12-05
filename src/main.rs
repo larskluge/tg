@@ -472,13 +472,13 @@ async fn run_command(
 
         Command::Chats(args) => {
             client.start().await?;
-            let chats = chats::list_chats(client, args.limit).await?;
+            let chats = chats::handle(client, chats::ChatsRequest::from(args)).await?;
             render_chat_list(format, &chats);
         }
 
         Command::Groups(args) => {
             client.start().await?;
-            let groups = groups::list_groups(client, args.limit).await?;
+            let groups = groups::handle(client, groups::GroupsRequest::from(args)).await?;
             render_chat_list(format, &groups);
         }
 
