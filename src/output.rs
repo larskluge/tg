@@ -1097,27 +1097,80 @@ impl PlainText for ReactResult {
     }
 }
 
-/// What `delete_chat` answers when it deleted the chat. Its refusals are
-/// failures with a `code` of their own (`not_found`, `newer_messages`,
-/// `not_private`), so `code` here is always `deleted`.
+/// What `delete_chat`, `report_chat` and `leave_chat` answer when they are
+/// done: the chat and, in `code`, what became of it. Their refusals are
+/// failures with a `code` of their own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeleteChatResult {
+pub struct ChatActResult {
     pub chat_id: i64,
     pub code: String,
 }
 
-impl DeleteChatResult {
-    pub fn deleted(chat_id: i64) -> Self {
+impl ChatActResult {
+    fn new(chat_id: i64, code: &str) -> Self {
         Self {
             chat_id,
-            code: "deleted".to_string(),
+            code: code.to_string(),
+        }
+    }
+
+    /// `delete_chat` deleted the chat.
+    pub fn deleted(chat_id: i64) -> Self {
+        Self::new(chat_id, "deleted")
+    }
+
+    /// `report_chat`: Telegram took the spam report.
+    pub fn reported(chat_id: i64) -> Self {
+        Self::new(chat_id, "reported")
+    }
+
+    /// `report_chat`: the chat offers no spam report, so nothing was
+    /// reported. No failure: the caller goes on to block and delete.
+    pub fn not_reportable(chat_id: i64) -> Self {
+        Self::new(chat_id, "not_reportable")
+    }
+
+    /// `leave_chat`: the account left the group.
+    pub fn left(chat_id: i64) -> Self {
+        Self::new(chat_id, "left")
+    }
+}
+
+impl PlainText for ChatActResult {
+    fn to_plain_text(&self) -> String {
+        let chat = self.chat_id;
+        match self.code.as_str() {
+            "deleted" => format!("Chat {chat} deleted"),
+            "reported" => format!("Chat {chat} reported as spam"),
+            "not_reportable" => {
+                format!("Chat {chat} offers no spam report; nothing was reported")
+            }
+            "left" => format!("Left chat {chat}"),
+            other => format!("Chat {chat}: {other}"),
         }
     }
 }
 
-impl PlainText for DeleteChatResult {
+/// What `block` answers: the sender and, in `code`, `blocked` or
+/// `unblocked`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockResult {
+    pub sender_id: i64,
+    pub code: String,
+}
+
+impl BlockResult {
+    pub fn new(sender_id: i64, blocked: bool) -> Self {
+        Self {
+            sender_id,
+            code: if blocked { "blocked" } else { "unblocked" }.to_string(),
+        }
+    }
+}
+
+impl PlainText for BlockResult {
     fn to_plain_text(&self) -> String {
-        format!("Chat {} deleted", self.chat_id)
+        format!("Sender {} {}", self.sender_id, self.code)
     }
 }
 

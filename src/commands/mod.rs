@@ -1,13 +1,16 @@
 pub mod auth_status;
+pub mod block;
 pub mod chats;
 pub mod delete_chat;
 pub mod download;
 pub mod groups;
+pub mod leave_chat;
 pub mod mark_read;
 pub mod mark_unread;
 pub mod message;
 pub mod messages;
 pub mod react;
+pub mod report_chat;
 pub mod search;
 pub mod send;
 pub mod serve;

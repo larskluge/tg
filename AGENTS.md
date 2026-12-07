@@ -41,7 +41,8 @@ GitHub issues moved here as `tg-gh<N>`, keeping their numbers). Storage, the Dol
   (`ReactionChanges`): what `react` waits on before it asks again
 - `commands/` - One file per command (`sync.rs` handles bulk message sync for machine consumers;
   `message.rs` re-reads one message; `react.rs` adds or takes back a reaction; `delete_chat.rs`
-  deletes a one-to-one chat up to a date; `serve.rs` holds the socket listener and the
+  deletes a one-to-one chat up to a date; `report_chat.rs`, `block.rs` and `leave_chat.rs` report
+  spam, block a sender and leave a group; `serve.rs` holds the socket listener and the
   subscription loop)
 - `reaction_poll.rs` - `tg serve`'s poll of group reactions: which groups and messages, the tiers,
   the guard against a drop in unread counts, and the round loop (`Poller`); `PollSource` is what it
@@ -60,8 +61,8 @@ and `~/.local/share/tg` on Linux), including `credentials.json`
 
 ## Rules
 
-- **No test and no agent acts on a real chat**: never a send, a reaction, a voice note or a
-  `delete_chat` against a real account. What TDLib does is read from its source or `td_api.tl` (at
+- **No test and no agent acts on a real chat**: never a send, a reaction, a voice note, a
+  `delete_chat`, a report, a block or a leave against a real account. What TDLib does is read from its source or `td_api.tl` (at
   what tdlib-rs pins) or measured read-only, and a measurement records numbers only.
 - **The output and the serve protocol are contracts** with Mycelium, Postmaster and Tavola: the
   shapes are in `README.md` and `docs/specs/2026-05-22-serve-design.md` (*Event frames*), and change
@@ -80,8 +81,9 @@ and `~/.local/share/tg` on Linux), including `credentials.json`
   temporary id, and a partial album answers per element (what is `delivered` is never resent). The
   text path's semantics stay as they are: other callers depend on them
   ([sending.md](docs/architecture/sending.md)).
-- **The requests that change a chat are strict**: `SendRequest`, `media::SendFile`, `ReactRequest`
-  and `DeleteChatRequest` carry `#[serde(deny_unknown_fields)]`; the others stay open on purpose
+- **The requests that change a chat are strict**: `SendRequest`, `media::SendFile`, `ReactRequest`,
+  `DeleteChatRequest`, `ReportChatRequest`, `BlockRequest` and `LeaveChatRequest` carry
+  `#[serde(deny_unknown_fields)]`; the others stay open on purpose
   (`WhoamiRequest` backs the container's health check; [serve.md](docs/architecture/serve.md)).
 - **The read socket serves `serve::READ_COMMANDS` only**: a command that changes a chat never
   goes on that list, and a new command stays off it until it is shown to change nothing
@@ -243,6 +245,9 @@ tg search "John"
 tg mark-read "John Doe"
 tg mark-unread --id 123456789
 tg delete-chat --id 123456789 --through 1790000000   # NEVER against a real chat from a test or an agent
+tg report-chat --chat 123456789          # spam, from the chat's bar; likewise NEVER against a real chat
+tg block --sender 123456789 [--unblock]  # likewise
+tg leave-chat --chat -1001666847309      # likewise
 echo '{"123": 42, "-1001666847309": 89508544512}' | tg sync [--limit 1000]
 echo '{"123": 0, "-1001666847309": 0}' | tg sync --reconcile-days 7
 echo '{"123": 42, "-1001666847309": 0}' | tg sync --oldest-first --limit 100

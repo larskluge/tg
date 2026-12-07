@@ -58,9 +58,79 @@ so an RCE there must not reach `send`). What the code relies on:
   it is synced, removed at shutdown. Its path must differ from the full one's, and isolation is
   the operator's: a directory (on the server, a volume) of its own.
 
-**Serve request strictness:** `SendRequest`, its nested `media::SendFile`, `ReactRequest` and
-`DeleteChatRequest` — the requests that change a chat — are the only serve request structs carrying
-`#[serde(deny_unknown_fields)]`. The others are deliberately open: `WhoamiRequest{}` backs
+**Report, block and leave (`report_chat`, `block`, `leave_chat`, since 0.23.0):** Postmaster's
+`report_spam`, `block_sender` and `leave_group` call them, for Tavola's New list: "Report spam,
+block and delete" on a first contact, "Report and leave" on a group a stranger added the account
+to. Each is one act; the caller orders them (report, then block, then `delete_chat`; report, then
+leave). `delete_chat`'s contract is in the README → *`delete_chat`*; these three answer the same
+way, a `code` on every answer.
+
+```json
+{"id": "1", "cmd": "report_chat", "args": {"chat_id": 555000111, "reason": "spam"}}
+-> {"id": "1", "ok": true, "result": {"chat_id": 555000111, "code": "reported"}}
+-> {"id": "1", "ok": true, "result": {"chat_id": 555000111, "code": "not_reportable"}}
+
+{"id": "2", "cmd": "block", "args": {"sender_id": 555000111, "block": true}}
+-> {"id": "2", "ok": true, "result": {"sender_id": 555000111, "code": "blocked"}}
+
+{"id": "3", "cmd": "leave_chat", "args": {"chat_id": -1009876543210}}
+-> {"id": "3", "ok": true, "result": {"chat_id": -1009876543210, "code": "left"}}
+-> {"id": "3", "ok": false, "code": "not_a_member", "error": "leave_chat: the account is no member of chat -1009876543210, so nothing was changed"}
+
+{"id": "4", "cmd": "block", "args": {"sender_id": 42, "block": true}}
+-> {"id": "4", "ok": false, "code": "refused", "tdlib": {"code": 400, "message": "Can't block self"}, "error": "block: TDLib did not block sender 42: Can't block self"}
+```
+
+| cmd | args, all required | answers `ok: true`, in `result.code` |
+|---|---|---|
+| `report_chat` | `chat_id` i64; `reason`: `"spam"`, the only one | `reported`: Telegram took it. `not_reportable`: the chat shows no "Report spam" bar, nothing was reported, and TDLib was not asked. No failure: the caller goes on to block and delete |
+| `block` | `sender_id` i64: a user (positive), or a supergroup or channel (negative); `block` bool: `false` takes the block back | `blocked` or `unblocked`, also for a sender that already was |
+| `leave_chat` | `chat_id` i64: a basic group or supergroup | `left` |
+
+| refusal, `ok: false` | from | |
+|---|---|---|
+| `code`: `not_found` | all three | TDLib does not know the chat (`getChat`: 400 "Chat not found") or the sender (400 "Unknown user identifier specified", "Unknown chat identifier specified"); nothing changed |
+| `code`: `not_a_member` | `leave_chat` | the account has left the group already or was removed (its status `left` or `banned`); nothing changed |
+| `code`: `not_a_group` | `leave_chat` | a one-to-one chat, a secret chat or a channel; nothing changed |
+| `code`: `refused` | all three | TDLib or Telegram refused, its error beside it as `tdlib`, `{"code": <i32>, "message": <string>}`, verbatim; nothing changed |
+| no `code` | all three | anything else, in its own words: the chat could not be read, or Telegram did not answer a report or a leave within 20 s (`tg serve` holds its client lock meanwhile; give a request 30 s) |
+
+Read from TDLib's source at `11e254af` (1.8.61; `td/telegram/…`), not measured: no test and no
+agent reports, blocks or leaves a real chat.
+
+- **A report is spam from the chat's bar, and nothing else.** 1.8.61's `reportChat` takes no
+  reason. With no option, no message ids and no text, on a chat whose bar offers "Report spam"
+  (`chatActionBarReportSpam`, or `chatActionBarReportAddBlock` on a first contact), it reports
+  the chat as spam (`messages.reportSpam`; `DialogManager::report_dialog`,
+  `MessagesManager::report_dialog_from_action_bar`). Anything else goes to Telegram's report menu,
+  whose entries only their labels, in the account's language, tell apart, so `message_ids` is no
+  arg and a chat without the bar is `not_reportable`, read from `getChat`'s `action_bar` first:
+  for a basic group whose bar TDLib knows, `reportChat` would answer ok and report nothing. A bar
+  gone between that read and the report lands on the menu, and answers `not_reportable` too.
+- **Report before block.** TDLib hides the bar as it reports, and blocking a user hides it as
+  well (`MessagesManager::set_dialog_is_blocked`): a report after the block, or a repeat of one, is
+  `not_reportable`. A report Telegram has not answered in 20 s is kept in TDLib's binlog and asked
+  again until it answers.
+- **`blocked` is TDLib's word, not yet Telegram's.** `setMessageSenderBlockList` (`blockListMain`,
+  or none to unblock) answers from TDLib's own state and asks Telegram afterwards, from its binlog
+  until Telegram answers (`set_message_sender_block_list`,
+  `DialogManager::toggle_dialog_is_blocked_on_server`). Only users, supergroups and channels can be
+  blocked: a basic group is `refused` ("Basic group chats can't be blocked").
+- **The membership is read first.** `leaveChat` answers ok and does nothing for a group the account
+  has left (`DialogParticipantManager::delete_chat_participant`'s `is_left`;
+  `set_channel_participant_status_impl` for an unchanged status), so `leave_chat` reads the status
+  from `getBasicGroup` or `getSupergroup` first, and a repeat whose first answer was lost is
+  `not_a_member`. A supergroup's owner who leaves keeps the ownership (TDLib sets
+  `chatMemberStatusCreator` with `is_member: false`). A basic group upgraded to a supergroup that
+  still shows the account as a member is `refused` ("Chat is deactivated").
+- **Closed, and on the full socket only**, like `delete_chat`. A client can learn whether a daemon
+  knows them without acting: `"args": {}` is answered ``invalid args: missing field …`` by 0.23.0
+  and later, and `unknown command: …` before. The CLI is `tg report-chat --chat <id>`,
+  `tg block --sender <id> [--unblock]` and `tg leave-chat --chat <id>`.
+
+**Serve request strictness:** `SendRequest`, its nested `media::SendFile`, `ReactRequest`,
+`DeleteChatRequest`, `ReportChatRequest`, `BlockRequest` and `LeaveChatRequest` — the requests that
+change a chat — are the only serve request structs carrying `#[serde(deny_unknown_fields)]`. The others are deliberately open: `WhoamiRequest{}` backs
 the container's `HealthCmd` (`tg whoami`, `HealthStartupTimeout=2m`), so tightening it risks
 the health gate for no benefit, and the remaining structs have caller sets that were never
 audited. `dispatch_other_commands_still_ignore_unknown_args` pins the decision so a later

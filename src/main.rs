@@ -7,13 +7,13 @@ use tg::bot_api;
 use tg::cli::{Cli, Command};
 use tg::client::TdLibClient;
 use tg::commands::{
-    auth_status, chats, delete_chat, download, groups, mark_read, mark_unread, message, messages,
-    react, search, send, serve, sync, unread, whoami,
+    auth_status, block, chats, delete_chat, download, groups, leave_chat, mark_read, mark_unread,
+    message, messages, react, report_chat, search, send, serve, sync, unread, whoami,
 };
 use tg::credentials::{self, ApiCredentials, BotEntry, CredentialsFile};
 use tg::error::{Result, TgError};
 use tg::output::{
-    ChatInfo, ContactInfo, DeleteChatResult, DownloadReport, DownloadStatus, MessageInfo,
+    BlockResult, ChatActResult, ChatInfo, ContactInfo, DownloadReport, DownloadStatus, MessageInfo,
     OutputFormat, ReactResult, SendResult, UserInfo, print_chats_table, print_contacts_table,
     print_error, print_list, print_messages_table, print_output, print_success,
 };
@@ -255,8 +255,25 @@ async fn route_via_serve(command: Command, stream: UnixStream, format: OutputFor
         }
         Command::DeleteChat(args) => {
             let req = delete_chat::DeleteChatRequest::from(args);
-            let result: DeleteChatResult =
+            let result: ChatActResult =
                 serve_client::send_request(stream, "delete_chat", req).await?;
+            print_output(format, &result);
+        }
+        Command::ReportChat(args) => {
+            let req = report_chat::ReportChatRequest::from(args);
+            let result: ChatActResult =
+                serve_client::send_request(stream, "report_chat", req).await?;
+            print_output(format, &result);
+        }
+        Command::Block(args) => {
+            let req = block::BlockRequest::from(args);
+            let result: BlockResult = serve_client::send_request(stream, "block", req).await?;
+            print_output(format, &result);
+        }
+        Command::LeaveChat(args) => {
+            let req = leave_chat::LeaveChatRequest::from(args);
+            let result: ChatActResult =
+                serve_client::send_request(stream, "leave_chat", req).await?;
             print_output(format, &result);
         }
         Command::Sync(args) => {
@@ -611,6 +628,26 @@ async fn run_command(
             client.start().await?;
             let result =
                 delete_chat::handle(client, delete_chat::DeleteChatRequest::from(args)).await?;
+            print_output(format, &result);
+        }
+
+        Command::ReportChat(args) => {
+            client.start().await?;
+            let result =
+                report_chat::handle(client, report_chat::ReportChatRequest::from(args)).await?;
+            print_output(format, &result);
+        }
+
+        Command::Block(args) => {
+            client.start().await?;
+            let result = block::handle(client, block::BlockRequest::from(args)).await?;
+            print_output(format, &result);
+        }
+
+        Command::LeaveChat(args) => {
+            client.start().await?;
+            let result =
+                leave_chat::handle(client, leave_chat::LeaveChatRequest::from(args)).await?;
             print_output(format, &result);
         }
 

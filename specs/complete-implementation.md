@@ -145,6 +145,7 @@ WaitTdlibParameters, WaitPhoneNumber, WaitCode, WaitPassword, Ready, Closed
 - List private chats, groups, unread chats
 - Basic chat info (id, name, unread_count, last_message)
 - Delete a one-to-one chat for yourself, unless it holds a message later than a date: `deleteChatHistory(chat_id, true, false)`, `tg delete-chat --id <ID> --through <UNIX SECONDS>` (since 0.17.0)
+- Report a chat as spam from its "Report spam" bar, block or unblock a sender, leave a group: `reportChat(chat_id, "", [], "")`, `setMessageSenderBlockList(sender_id, blockListMain | null)`, `leaveChat(chat_id)`; `tg report-chat`, `tg block [--unblock]`, `tg leave-chat` (since 0.23.0)
 
 ### Missing - To Implement
 

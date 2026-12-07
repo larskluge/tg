@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::cli::DeleteChatArgs;
 use crate::client::{ChatPresence, TelegramClient, format_timestamp};
 use crate::error::{Refusal, Result, TgError};
-use crate::output::DeleteChatResult;
+use crate::output::ChatActResult;
 
 /// How far ahead of the clock `through` may lie. It is the date of a message
 /// the caller saw, Telegram's, so it is never ahead by more than the clocks
@@ -46,7 +46,7 @@ impl From<DeleteChatArgs> for DeleteChatRequest {
 pub async fn handle<C: TelegramClient>(
     client: &C,
     req: DeleteChatRequest,
-) -> Result<DeleteChatResult> {
+) -> Result<ChatActResult> {
     handle_at(client, req, chrono::Utc::now().timestamp()).await
 }
 
@@ -54,7 +54,7 @@ async fn handle_at<C: TelegramClient>(
     client: &C,
     req: DeleteChatRequest,
     now: i64,
-) -> Result<DeleteChatResult> {
+) -> Result<ChatActResult> {
     let DeleteChatRequest {
         id: chat_id,
         through,
@@ -102,7 +102,7 @@ async fn handle_at<C: TelegramClient>(
         // Deleted already, in a Telegram app or by an earlier request whose
         // answer was lost: nothing is left to ask Telegram for.
         if chat.looks_deleted() && in_history.is_none() {
-            return Ok(DeleteChatResult::deleted(chat_id));
+            return Ok(ChatActResult::deleted(chat_id));
         }
         return Err(TgError::Other(format!(
             "delete_chat: TDLib knows no last message of chat {chat_id}, and without one it would ask Telegram to delete with no bound, so nothing was deleted"
@@ -119,7 +119,7 @@ async fn handle_at<C: TelegramClient>(
             // No refusal: the outcome is not known yet.
             other => TgError::Other(format!("delete_chat: chat {chat_id}: {other}")),
         })?;
-    Ok(DeleteChatResult::deleted(chat_id))
+    Ok(ChatActResult::deleted(chat_id))
 }
 
 /// How long the history read may take. It goes to Telegram when TDLib does
@@ -241,7 +241,7 @@ mod tests {
         let result = handle_at(&client, request(i64::from(seen)), NOW)
             .await
             .unwrap();
-        assert_eq!(result, DeleteChatResult::deleted(PEER));
+        assert_eq!(result, ChatActResult::deleted(PEER));
         assert_eq!(result.code, "deleted");
         assert_eq!(deleted(&client), vec![PEER]);
     }
@@ -308,7 +308,7 @@ mod tests {
         assert!(deleted(&client).is_empty());
 
         let result = handle_at(&client, request(NOW - 30), NOW).await.unwrap();
-        assert_eq!(result, DeleteChatResult::deleted(PEER));
+        assert_eq!(result, ChatActResult::deleted(PEER));
         assert_eq!(deleted(&client), vec![PEER]);
     }
 
@@ -321,7 +321,7 @@ mod tests {
             ..client_with(PEER, private(None))
         };
         let result = handle_at(&client, request(NOW - 30), NOW).await.unwrap();
-        assert_eq!(result, DeleteChatResult::deleted(PEER));
+        assert_eq!(result, ChatActResult::deleted(PEER));
         assert_eq!(deleted(&client), vec![PEER]);
     }
 
@@ -366,7 +366,7 @@ mod tests {
         };
         handle_at(&client, request(NOW - 600), NOW).await.unwrap();
         let again = handle_at(&client, request(NOW - 600), NOW).await.unwrap();
-        assert_eq!(again, DeleteChatResult::deleted(PEER));
+        assert_eq!(again, ChatActResult::deleted(PEER));
         assert_eq!(deleted(&client), vec![PEER], "asked once");
 
         let elsewhere = MockClient {
@@ -374,7 +374,7 @@ mod tests {
             ..client_with(PEER, gone())
         };
         let result = handle_at(&elsewhere, request(NOW), NOW).await.unwrap();
-        assert_eq!(result, DeleteChatResult::deleted(PEER));
+        assert_eq!(result, ChatActResult::deleted(PEER));
         assert!(deleted(&elsewhere).is_empty());
     }
 
@@ -415,7 +415,7 @@ mod tests {
         assert!(!text.contains("did not delete"), "{text}");
         assert!(text.contains("not confirmed"), "{text}");
         let again = handle_at(&client, request(NOW - 600), NOW).await.unwrap();
-        assert_eq!(again, DeleteChatResult::deleted(PEER));
+        assert_eq!(again, ChatActResult::deleted(PEER));
         assert_eq!(deleted(&client), vec![PEER]);
     }
 
@@ -449,7 +449,7 @@ mod tests {
         // A clock a minute behind Telegram's is no reason to refuse.
         let behind = client_with(PEER, private(Some(NOW as i32 + 60)));
         let result = handle_at(&behind, request(NOW + 60), NOW).await.unwrap();
-        assert_eq!(result, DeleteChatResult::deleted(PEER));
+        assert_eq!(result, ChatActResult::deleted(PEER));
     }
 
     #[test]

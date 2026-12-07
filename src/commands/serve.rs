@@ -959,6 +959,9 @@ mod tests {
             r#"{"id":"m","cmd":"mark_read","args":{"id":42}}"#,
             r#"{"id":"u","cmd":"mark_unread","args":{"id":42}}"#,
             r#"{"id":"d","cmd":"delete_chat","args":{"id":42,"through":1}}"#,
+            r#"{"id":"p","cmd":"report_chat","args":{"chat_id":42,"reason":"spam"}}"#,
+            r#"{"id":"b","cmd":"block","args":{"sender_id":42,"block":true}}"#,
+            r#"{"id":"l","cmd":"leave_chat","args":{"chat_id":-42}}"#,
         ] {
             let answer = ask(&read, line).await;
             assert_eq!(answer["ok"], false, "{answer}");

@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 use tokio::sync::{Mutex, broadcast};
 
 use crate::credentials::tg_data_dir;
-use crate::error::{Result, TgError};
+use crate::error::{Result, TdLibError, TgError};
 use crate::marks;
 use crate::media::{MediaFile, Presentation};
 use crate::output::{
@@ -44,6 +44,31 @@ pub enum BoundaryResult {
     /// Stop at this message id (inclusive). The id is one above the newest
     /// message that predates the cutoff, so that message is itself excluded.
     BoundAt(i64),
+}
+
+/// What `report_chat` and `leave_chat` read of a chat before they act on it,
+/// from TDLib's local state (`getChat`, and `getBasicGroup` or
+/// `getSupergroup` for a group's membership).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatStanding {
+    pub kind: ChatTypeKind,
+    /// The chat shows Telegram's "Report spam" bar (`chatActionBarReportSpam`
+    /// or `chatActionBarReportAddBlock`): `reportChat` with no option, no
+    /// messages and no text then reports it as spam (`messages.reportSpam`).
+    pub can_report_spam: bool,
+    /// For a group, the account's status in it is a member's (not left, not
+    /// banned). Always `true` for any other chat.
+    pub is_member: bool,
+}
+
+/// What `reportChat` did with a spam report from the chat's bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpamReport {
+    /// Telegram took it (`reportChatResultOk`).
+    Reported,
+    /// TDLib went to Telegram's report menu instead, the bar having gone in
+    /// the meantime, and nothing was reported.
+    MenuOffered,
 }
 
 /// What TDLib's local state says about whether a chat still exists for this
@@ -253,6 +278,27 @@ pub trait TelegramClient: Send + Sync {
     /// knows of, so the caller makes sure it knows one first.
     async fn delete_chat_history(&self, chat_id: i64) -> Result<()>;
 
+    /// [`ChatStanding`] from TDLib's local state: `None` for TDLib's 400
+    /// "Chat not found". Any other failure is an error.
+    async fn find_chat_standing(&self, chat_id: i64) -> Result<Option<ChatStanding>>;
+
+    /// Report the chat as spam from its "Report spam" bar: `reportChat` with
+    /// no option, no message ids and no text, answered once Telegram has. The
+    /// caller makes sure the bar is there first. Telegram's refusal is
+    /// [`TgError::TdLibRefused`].
+    async fn report_chat_spam(&self, chat_id: i64) -> Result<SpamReport>;
+
+    /// Put the sender on the account's main block list, or with `blocked:
+    /// false` take it off: `setMessageSenderBlockList` with `blockListMain`
+    /// or none. A positive id is a user, a negative one a chat. TDLib answers
+    /// from its own state and asks Telegram afterwards, keeping the request
+    /// until Telegram answers. Its refusal is [`TgError::TdLibRefused`].
+    async fn set_message_sender_blocked(&self, sender_id: i64, blocked: bool) -> Result<()>;
+
+    /// Leave a basic group or a supergroup: `leaveChat`, answered once
+    /// Telegram has. Its refusal is [`TgError::TdLibRefused`].
+    async fn leave_chat(&self, chat_id: i64) -> Result<()>;
+
     async fn download_message_media(
         &self,
         chat_id: i64,
@@ -320,6 +366,11 @@ const REPLY_CHECK_TIMEOUT_SECS: u64 = 10;
 /// `delete_chat`'s history read a request is answered within about 30 s, so
 /// tg's own words arrive before a caller that gives it 40 s gives up.
 const DELETE_CHAT_TIMEOUT_SECS: u64 = 20;
+
+/// Maximum seconds to wait for Telegram to answer a report or a leave. `tg
+/// serve` holds its client lock meanwhile, so nothing else is served while
+/// Telegram is out of reach.
+const CHAT_ACT_TIMEOUT_SECS: u64 = 20;
 
 /// Maximum seconds to read one message by id. TDLib answers from its cache at
 /// once, and fetches a message it does not hold over the network: that is the
@@ -1202,8 +1253,10 @@ impl TdLibClient {
     }
 }
 
+/// A chat's kind, from TDLib's chat type ([`chat_type_kind`]). `Other` is a
+/// secret chat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ChatTypeKind {
+pub enum ChatTypeKind {
     Private,
     BasicGroup,
     Supergroup,
@@ -1706,6 +1759,36 @@ fn chat_presence(chat: &tdlib_rs::types::Chat) -> ChatPresence {
 /// TDLib's error for a chat it does not know: 400 "Chat not found".
 fn is_unknown_chat(e: &tdlib_rs::types::Error) -> bool {
     e.code == 400 && e.message == "Chat not found"
+}
+
+/// TDLib's error for a message sender it does not know
+/// (`get_message_sender_dialog_id`, `td/telegram/MessageSender.cpp`).
+pub fn is_unknown_sender(e: &TdLibError) -> bool {
+    e.code == 400
+        && matches!(
+            e.message.as_str(),
+            "Unknown user identifier specified" | "Unknown chat identifier specified"
+        )
+}
+
+/// The account is a member by this status: not left, not banned, and a
+/// creator or restricted member who has not left.
+fn is_member_status(status: &tdlib_rs::enums::ChatMemberStatus) -> bool {
+    use tdlib_rs::enums::ChatMemberStatus;
+    match status {
+        ChatMemberStatus::Creator(c) => c.is_member,
+        ChatMemberStatus::Restricted(r) => r.is_member,
+        ChatMemberStatus::Administrator(_) | ChatMemberStatus::Member(_) => true,
+        ChatMemberStatus::Left | ChatMemberStatus::Banned(_) => false,
+    }
+}
+
+/// TDLib's refusal, as the error a caller reads it from.
+fn tdlib_refused(e: tdlib_rs::types::Error) -> TgError {
+    TgError::TdLibRefused {
+        message: e.message.clone(),
+        tdlib: e.into(),
+    }
 }
 
 // Helper to extract Chat fields from the enum
@@ -4207,6 +4290,93 @@ impl TelegramClient for TdLibClient {
         }
     }
 
+    async fn find_chat_standing(&self, chat_id: i64) -> Result<Option<ChatStanding>> {
+        use tdlib_rs::enums::{ChatActionBar, ChatType};
+        let client_id = self.get_client_id().await?;
+        let chat = match tdlib_rs::functions::get_chat(chat_id, client_id).await {
+            Ok(chat) => unwrap_chat(chat),
+            Err(e) if is_unknown_chat(&e) => return Ok(None),
+            Err(e) => return Err(TgError::TdLib(e.message)),
+        };
+        let status = match &chat.r#type {
+            ChatType::BasicGroup(g) => {
+                let tdlib_rs::enums::BasicGroup::BasicGroup(group) =
+                    tdlib_rs::functions::get_basic_group(g.basic_group_id, client_id)
+                        .await
+                        .map_err(|e| TgError::TdLib(e.message))?;
+                Some(group.status)
+            }
+            ChatType::Supergroup(g) => {
+                let tdlib_rs::enums::Supergroup::Supergroup(group) =
+                    tdlib_rs::functions::get_supergroup(g.supergroup_id, client_id)
+                        .await
+                        .map_err(|e| TgError::TdLib(e.message))?;
+                Some(group.status)
+            }
+            ChatType::Private(_) | ChatType::Secret(_) => None,
+        };
+        Ok(Some(ChatStanding {
+            kind: chat_type_kind(&chat.r#type),
+            can_report_spam: matches!(
+                chat.action_bar,
+                Some(ChatActionBar::ReportSpam(_) | ChatActionBar::ReportAddBlock(_))
+            ),
+            is_member: status.as_ref().is_none_or(is_member_status),
+        }))
+    }
+
+    async fn report_chat_spam(&self, chat_id: i64) -> Result<SpamReport> {
+        let client_id = self.get_client_id().await?;
+        // With no option, no messages and no text, TDLib reports from the
+        // chat's bar when it offers "Report spam"
+        // (`DialogManager::report_dialog`, `report_dialog_from_action_bar`).
+        let answer = tokio::time::timeout(
+            tokio::time::Duration::from_secs(CHAT_ACT_TIMEOUT_SECS),
+            tdlib_rs::functions::report_chat(chat_id, String::new(), vec![], String::new(), client_id),
+        )
+        .await
+        .map_err(|_| {
+            TgError::Other(format!(
+                "Telegram has not answered within {CHAT_ACT_TIMEOUT_SECS}s; TDLib has hidden the chat's bar and keeps asking Telegram until it answers"
+            ))
+        })?
+        .map_err(tdlib_refused)?;
+        Ok(match answer {
+            tdlib_rs::enums::ReportChatResult::Ok => SpamReport::Reported,
+            _ => SpamReport::MenuOffered,
+        })
+    }
+
+    async fn set_message_sender_blocked(&self, sender_id: i64, blocked: bool) -> Result<()> {
+        use tdlib_rs::enums::{BlockList, MessageSender};
+        use tdlib_rs::types::{MessageSenderChat, MessageSenderUser};
+        let client_id = self.get_client_id().await?;
+        let sender = if sender_id > 0 {
+            MessageSender::User(MessageSenderUser { user_id: sender_id })
+        } else {
+            MessageSender::Chat(MessageSenderChat { chat_id: sender_id })
+        };
+        let block_list = blocked.then_some(BlockList::Main);
+        tdlib_rs::functions::set_message_sender_block_list(sender, block_list, client_id)
+            .await
+            .map_err(tdlib_refused)
+    }
+
+    async fn leave_chat(&self, chat_id: i64) -> Result<()> {
+        let client_id = self.get_client_id().await?;
+        tokio::time::timeout(
+            tokio::time::Duration::from_secs(CHAT_ACT_TIMEOUT_SECS),
+            tdlib_rs::functions::leave_chat(chat_id, client_id),
+        )
+        .await
+        .map_err(|_| {
+            TgError::Other(format!(
+                "Telegram has not answered within {CHAT_ACT_TIMEOUT_SECS}s, so whether the account left is not known yet"
+            ))
+        })?
+        .map_err(tdlib_refused)
+    }
+
     async fn download_message_media(
         &self,
         chat_id: i64,
@@ -4699,6 +4869,28 @@ pub mod mock {
         pub delete_unconfirmed: bool,
         /// Every chat `delete_chat_history` was asked to delete, refused ones too.
         pub deleted_chats: std::sync::Mutex<Vec<i64>>,
+        /// What `find_chat_standing` answers per chat; a chat with none is one
+        /// TDLib does not know. As in TDLib, a spam report hides the chat's
+        /// bar, blocking a user hides the bar of the chat with them, and
+        /// leaving a group ends the membership.
+        pub standings: std::sync::Mutex<std::collections::HashMap<i64, ChatStanding>>,
+        /// The senders TDLib knows; `set_message_sender_blocked` refuses any
+        /// other as TDLib does ("Unknown user identifier specified").
+        pub known_senders: Vec<i64>,
+        /// When set, `report_chat_spam`, `set_message_sender_blocked` and
+        /// `leave_chat` are refused with this as TDLib's error, and change
+        /// nothing.
+        pub act_refusal: Option<TdLibError>,
+        /// When set, `report_chat_spam` lands on Telegram's report menu and
+        /// reports nothing, as when the bar went in the meantime.
+        pub report_offers_menu: bool,
+        /// Every chat `report_chat_spam` was asked to report, refused ones too.
+        pub reported_chats: std::sync::Mutex<Vec<i64>>,
+        /// Every `set_message_sender_blocked` call as `(sender_id, blocked)`,
+        /// refused ones too.
+        pub block_calls: std::sync::Mutex<Vec<(i64, bool)>>,
+        /// Every chat `leave_chat` was asked to leave, refused ones too.
+        pub left_chats: std::sync::Mutex<Vec<i64>>,
         /// The reactions a message carries, by `(chat_id, message_id)`. What
         /// `get_message` reports, and what a reaction call changes.
         pub reactions:
@@ -4755,6 +4947,17 @@ pub mod mock {
     }
 
     impl MockClient {
+        /// [`MockClient::act_refusal`], as TDLib refuses.
+        fn refuse_act(&self) -> Result<()> {
+            match &self.act_refusal {
+                Some(tdlib) => Err(TgError::TdLibRefused {
+                    message: tdlib.message.clone(),
+                    tdlib: tdlib.clone(),
+                }),
+                None => Ok(()),
+            }
+        }
+
         /// Ask this mock's Telegram for a change TDLib's copy already shows.
         async fn ask_telegram(
             &self,
@@ -4897,6 +5100,13 @@ pub mod mock {
                 delete_refusal: None,
                 delete_unconfirmed: false,
                 deleted_chats: std::sync::Mutex::new(Vec::new()),
+                standings: std::sync::Mutex::new(std::collections::HashMap::new()),
+                known_senders: vec![],
+                act_refusal: None,
+                report_offers_menu: false,
+                reported_chats: std::sync::Mutex::new(Vec::new()),
+                block_calls: std::sync::Mutex::new(Vec::new()),
+                left_chats: std::sync::Mutex::new(Vec::new()),
                 reactions: std::sync::Mutex::new(std::collections::HashMap::new()),
                 // Telegram's spellings: its heart carries no variation selector.
                 available_reactions: vec![
@@ -5353,6 +5563,55 @@ pub mod mock {
                 return Err(TgError::Other(
                     "Telegram has not confirmed it in time".to_string(),
                 ));
+            }
+            Ok(())
+        }
+
+        async fn find_chat_standing(&self, chat_id: i64) -> Result<Option<ChatStanding>> {
+            if let Some(reason) = &self.find_chat_error {
+                return Err(TgError::TdLib(reason.clone()));
+            }
+            Ok(self.standings.lock().unwrap().get(&chat_id).copied())
+        }
+
+        async fn report_chat_spam(&self, chat_id: i64) -> Result<SpamReport> {
+            self.reported_chats.lock().unwrap().push(chat_id);
+            self.refuse_act()?;
+            if self.report_offers_menu {
+                return Ok(SpamReport::MenuOffered);
+            }
+            if let Some(chat) = self.standings.lock().unwrap().get_mut(&chat_id) {
+                chat.can_report_spam = false;
+            }
+            Ok(SpamReport::Reported)
+        }
+
+        async fn set_message_sender_blocked(&self, sender_id: i64, blocked: bool) -> Result<()> {
+            self.block_calls.lock().unwrap().push((sender_id, blocked));
+            if !self.known_senders.contains(&sender_id) {
+                return Err(TgError::TdLibRefused {
+                    message: "Unknown user identifier specified".to_string(),
+                    tdlib: TdLibError {
+                        code: 400,
+                        message: "Unknown user identifier specified".to_string(),
+                    },
+                });
+            }
+            self.refuse_act()?;
+            if blocked
+                && sender_id > 0
+                && let Some(chat) = self.standings.lock().unwrap().get_mut(&sender_id)
+            {
+                chat.can_report_spam = false;
+            }
+            Ok(())
+        }
+
+        async fn leave_chat(&self, chat_id: i64) -> Result<()> {
+            self.left_chats.lock().unwrap().push(chat_id);
+            self.refuse_act()?;
+            if let Some(chat) = self.standings.lock().unwrap().get_mut(&chat_id) {
+                chat.is_member = false;
             }
             Ok(())
         }

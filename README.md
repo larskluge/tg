@@ -14,6 +14,7 @@ A modern CLI tool for interacting with Telegram, built in Rust using [TDLib](htt
 - **Reactions** — every listed message carries its emoji reactions; `tg react` adds one or takes it back, and `tg message` reads one message again
 - **Mark read/unread** — manage read state of chats
 - **Delete a chat** — `tg delete-chat` deletes a one-to-one chat for yourself, unless it holds a message later than the one you saw
+- **Report, block, leave** — `tg report-chat` reports a chat as spam from its "Report spam" bar, `tg block` blocks a sender (or `--unblock`s it), `tg leave-chat` leaves a group
 - **Long-lived server** — `tg serve` keeps a TDLib client warm so every other `tg <cmd>` skips cold start
 - **Live events** — `tg stream` prints new, edited and deleted messages from `tg serve` as they happen (machine use)
 - **Bulk sync** — fetch new messages for multiple chats in a single session (machine use)
@@ -121,6 +122,11 @@ tg mark-unread --id 123456789
 
 # Delete a one-to-one chat for yourself, unless it holds a message later than --through (Unix seconds)
 tg delete-chat --id 123456789 --through 1790000000
+
+# Report a chat as spam from its "Report spam" bar, block its sender, leave a group
+tg report-chat --chat 123456789
+tg block --sender 123456789 [--unblock]
+tg leave-chat --chat -1001666847309
 
 # Run the long-lived server so other commands skip cold start
 tg serve
@@ -234,7 +240,7 @@ The socket path is resolved in this order:
 `TG_SERVE_READ_SOCKET=/path` (since 0.21.0) binds a second socket beside the first, also `0600`,
 that serves only the reads: `whoami`, `chats`, `groups`, `unread`, `search`, `messages`,
 `message`, `download`, `sync` and `subscribe`. Every other `cmd` (`send`, `react`, `mark_read`,
-`mark_unread`, `delete_chat`, and any added later) is answered there with `ok: false` and does
+`mark_unread`, `delete_chat`, `report_chat`, `block`, `leave_chat`, and any added later) is answered there with `ok: false` and does
 nothing. A reader that must never write to a chat is given only this one, in a directory of its
 own, so it cannot reach the full socket: Mycelium on the server. Unset or empty, there is none; the
 same path as the full socket refuses to start.
@@ -265,9 +271,12 @@ which elements arrived instead of assuming none did. Every other failure has no
 
 A refusal whose caller acts on why carries the reason as one word, `code`, beside
 `error` (since 0.17.0): `{"id": "1", "ok": false, "code": "newer_messages", "error": "…"}`.
-Only [`delete_chat`](#delete_chat-since-0170) refuses so. Every other failure has no `code`.
+Only [`delete_chat`](#delete_chat-since-0170) and [`report_chat`, `block` and
+`leave_chat`](#report_chat-block-and-leave_chat-since-0230) refuse so; their `refused` carries
+TDLib's own error beside it, `"tdlib": {"code": 400, "message": "…"}` (since 0.23.0). Every other
+failure has no `code`.
 
-`cmd` is one of: `whoami`, `chats`, `groups`, `unread`, `search`, `messages`, `message`, `send`, `react`, `download`, `mark_read`, `mark_unread`, `delete_chat`, `sync`, `subscribe`. `args` field names are snake_case and match the corresponding CLI flags. The `result` shape matches each command's `--json` output today. `subscribe` is different: it turns the connection into an event stream — see [Live events](#live-events-subscribe-and-tg-stream-since-0110).
+`cmd` is one of: `whoami`, `chats`, `groups`, `unread`, `search`, `messages`, `message`, `send`, `react`, `download`, `mark_read`, `mark_unread`, `delete_chat`, `report_chat`, `block`, `leave_chat`, `sync`, `subscribe`. `args` field names are snake_case and match the corresponding CLI flags. The `result` shape matches each command's `--json` output today. `subscribe` is different: it turns the connection into an event stream — see [Live events](#live-events-subscribe-and-tg-stream-since-0110).
 
 `send` rejects unknown `args` keys rather than ignoring them:
 
@@ -275,7 +284,7 @@ Only [`delete_chat`](#delete_chat-since-0170) refuses so. Every other failure ha
 {"id": "1", "ok": false, "error": "invalid args: unknown field `x`, expected one of `message`, `name`, `id`, `to`, `group`, `parse_mode`, `files`, `reply_to`"}
 ```
 
-So do [`react`](#react-since-0120) and [`delete_chat`](#delete_chat-since-0170). The other commands still ignore unknown keys. For a
+So do [`react`](#react-since-0120), [`delete_chat`](#delete_chat-since-0170), `report_chat`, `block` and `leave_chat`. The other commands still ignore unknown keys. For a
 recipient or identity field, a silent drop means a message delivered to the wrong place with
 `ok: true`, which is worse than a refusal the caller can retry.
 
@@ -590,6 +599,16 @@ later than `through`, the date of the newest message the caller saw there:
   delete_chat` before.
 
 The CLI is `tg delete-chat --id <id> --through <unix seconds>`.
+
+#### `report_chat`, `block` and `leave_chat` (since 0.23.0)
+
+`report_chat` (`{"chat_id": <i64>, "reason": "spam"}`) reports a chat as spam from its "Report
+spam" bar, `block` (`{"sender_id": <i64>, "block": <bool>}`) blocks a sender or takes the block
+back, `leave_chat` (`{"chat_id": <i64>}`) leaves a basic group or supergroup. Each answers a `code`:
+`result.code` `reported`, `not_reportable` (no failure: nothing was reported, the chat shows no
+bar), `blocked`, `unblocked` or `left`; refused, `not_found`, `not_a_member`, `not_a_group`, or
+`refused` with TDLib's `tdlib` beside it. The request and answer JSON, every code and what TDLib
+does are in [docs/architecture/serve.md](docs/architecture/serve.md) → *Report, block and leave*.
 
 ### Live events: `subscribe` and `tg stream` (since 0.11.0)
 

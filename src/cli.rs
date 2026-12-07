@@ -55,6 +55,15 @@ pub enum Command {
     /// Delete a one-to-one chat for yourself, unless it holds a message later than --through
     DeleteChat(DeleteChatArgs),
 
+    /// Report a chat as spam from its "Report spam" bar
+    ReportChat(ReportChatArgs),
+
+    /// Block a sender (a user, or a supergroup or channel), or with --unblock take the block back
+    Block(BlockArgs),
+
+    /// Leave a basic group or supergroup
+    LeaveChat(LeaveChatArgs),
+
     /// Search contacts by name
     Search(SearchArgs),
 
@@ -261,6 +270,37 @@ pub struct DeleteChatArgs {
     /// whose last message is later is not deleted
     #[arg(long, allow_hyphen_values = true)]
     pub through: i64,
+}
+
+#[derive(Parser, Debug)]
+pub struct ReportChatArgs {
+    /// Chat ID: a one-to-one chat's is the other person's user id. Supports
+    /// negative IDs for groups.
+    #[arg(long, allow_hyphen_values = true)]
+    pub chat: i64,
+
+    /// Why the chat is reported
+    #[arg(long, value_enum, default_value_t = crate::commands::report_chat::ReportReason::Spam)]
+    pub reason: crate::commands::report_chat::ReportReason,
+}
+
+#[derive(Parser, Debug)]
+pub struct BlockArgs {
+    /// The sender's ID: a user's (positive), or a supergroup's or channel's
+    /// (negative)
+    #[arg(long, allow_hyphen_values = true)]
+    pub sender: i64,
+
+    /// Take the block back instead
+    #[arg(long)]
+    pub unblock: bool,
+}
+
+#[derive(Parser, Debug)]
+pub struct LeaveChatArgs {
+    /// Chat ID of the basic group or supergroup (negative)
+    #[arg(long, allow_hyphen_values = true)]
+    pub chat: i64,
 }
 
 #[derive(Parser, Debug)]
@@ -929,6 +969,46 @@ mod tests {
         // The bound is the whole guard: without it a chat would be deleted
         // whatever came in since.
         assert!(Cli::try_parse_from(["tg", "delete-chat", "--id", "123456789"]).is_err());
+    }
+
+    #[test]
+    fn parse_report_chat_defaults_to_spam() {
+        let cli = Cli::parse_from(["tg", "report-chat", "--chat", "-1009876543210"]);
+        match cli.command {
+            Command::ReportChat(args) => {
+                assert_eq!(args.chat, -1009876543210);
+                assert_eq!(
+                    args.reason,
+                    crate::commands::report_chat::ReportReason::Spam
+                );
+            }
+            _ => panic!("Expected ReportChat command"),
+        }
+        assert!(
+            Cli::try_parse_from(["tg", "report-chat", "--chat", "1", "--reason", "fake"]).is_err()
+        );
+    }
+
+    #[test]
+    fn parse_block_and_unblock() {
+        let block = Cli::parse_from(["tg", "block", "--sender", "555000111"]);
+        let unblock = Cli::parse_from(["tg", "block", "--sender", "-1009876543210", "--unblock"]);
+        match (block.command, unblock.command) {
+            (Command::Block(block), Command::Block(unblock)) => {
+                assert_eq!((block.sender, block.unblock), (555000111, false));
+                assert_eq!((unblock.sender, unblock.unblock), (-1009876543210, true));
+            }
+            _ => panic!("Expected Block commands"),
+        }
+    }
+
+    #[test]
+    fn parse_leave_chat_by_negative_id() {
+        let cli = Cli::parse_from(["tg", "leave-chat", "--chat", "-1009876543210"]);
+        match cli.command {
+            Command::LeaveChat(args) => assert_eq!(args.chat, -1009876543210),
+            _ => panic!("Expected LeaveChat command"),
+        }
     }
 
     #[test]

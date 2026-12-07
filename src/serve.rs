@@ -11,11 +11,11 @@ use tdlib_rs::enums::Update;
 
 use crate::client::TelegramClient;
 use crate::commands::{
-    chats, delete_chat, download, groups, mark_read, mark_unread, message, messages, react, search,
-    send, sync, unread, whoami,
+    block, chats, delete_chat, download, groups, leave_chat, mark_read, mark_unread, message,
+    messages, react, report_chat, search, send, sync, unread, whoami,
 };
 use crate::credentials::tg_data_dir;
-use crate::error::{Result, TgError};
+use crate::error::{Result, TdLibError, TgError};
 
 /// Resolve the Unix socket path for `tg serve`.
 ///
@@ -53,9 +53,9 @@ pub fn read_socket_path() -> Option<PathBuf> {
 
 /// What the read socket serves: every command that changes nothing in a chat.
 /// `download` writes a file into the daemon's download directory, never to a
-/// chat, so it is here. `send`, `react`, `mark_read`, `mark_unread` and
-/// `delete_chat` are not, and neither is a command added later until it is
-/// listed here.
+/// chat, so it is here. `send`, `react`, `mark_read`, `mark_unread`,
+/// `delete_chat`, `report_chat`, `block` and `leave_chat` are not, and neither
+/// is a command added later until it is listed here.
 pub const READ_COMMANDS: &[&str] = &[
     "whoami",
     "chats",
@@ -117,10 +117,15 @@ pub struct ResponseEnvelope {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub error: Option<String>,
     /// A failure's reason as a word, beside its sentence, where the caller
-    /// acts on why (since 0.17.0): `delete_chat`'s refusals. Absent from every
-    /// other answer, so an answer without one is the bytes it always was.
+    /// acts on why (since 0.17.0): the refusals of `delete_chat`,
+    /// `report_chat`, `block` and `leave_chat`. Absent from every other
+    /// answer, so an answer without one is the bytes it always was.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub code: Option<String>,
+    /// TDLib's own error beside a `refused` code (since 0.23.0): its code and
+    /// message as TDLib gave them. Absent from every other answer.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub tdlib: Option<TdLibError>,
 }
 
 impl ResponseEnvelope {
@@ -131,6 +136,7 @@ impl ResponseEnvelope {
             result: Some(value),
             error: None,
             code: None,
+            tdlib: None,
         }
     }
 
@@ -141,6 +147,7 @@ impl ResponseEnvelope {
             result: None,
             error: Some(message.into()),
             code: None,
+            tdlib: None,
         }
     }
 
@@ -166,6 +173,7 @@ impl ResponseEnvelope {
             result: Some(value),
             error: Some(message.into()),
             code: None,
+            tdlib: None,
         }
     }
 }
@@ -278,7 +286,10 @@ impl StreamEvent {
 fn error_response(id: serde_json::Value, e: TgError) -> ResponseEnvelope {
     let message = e.to_string();
     if let Some(code) = e.code() {
-        return ResponseEnvelope::refused(id, code, message);
+        return ResponseEnvelope {
+            tdlib: e.tdlib_error().cloned(),
+            ..ResponseEnvelope::refused(id, code, message)
+        };
     }
     match e.partial_send() {
         None => ResponseEnvelope::err(id, message),
@@ -315,6 +326,9 @@ pub async fn dispatch<C: TelegramClient>(client: &C, env: RequestEnvelope) -> Re
         "mark_read" => execute(env.args, |r| mark_read::handle(client, r)).await,
         "mark_unread" => execute(env.args, |r| mark_unread::handle(client, r)).await,
         "delete_chat" => execute(env.args, |r| delete_chat::handle(client, r)).await,
+        "report_chat" => execute(env.args, |r| report_chat::handle(client, r)).await,
+        "block" => execute(env.args, |r| block::handle(client, r)).await,
+        "leave_chat" => execute(env.args, |r| leave_chat::handle(client, r)).await,
         "sync" => execute(env.args, |r| sync::handle(client, r)).await,
         SUBSCRIBE_CMD => Err(TgError::Other(
             "subscribe turns the connection into an event stream, so only `tg serve`'s connection loop can answer it"
@@ -675,6 +689,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dispatch_report_chat_answers_reported_or_not_reportable() {
+        // Not reportable is no failure: the caller goes on to block and delete.
+        let client = MockClient::default();
+        for (chat_id, can_report_spam) in [(555_000_111, true), (555_000_222, false)] {
+            client.standings.lock().unwrap().insert(
+                chat_id,
+                crate::client::ChatStanding {
+                    kind: crate::client::ChatTypeKind::Private,
+                    can_report_spam,
+                    is_member: true,
+                },
+            );
+        }
+        let reported = dispatch(
+            &client,
+            req(
+                "r1",
+                "report_chat",
+                json!({"chat_id": 555_000_111, "reason": "spam"}),
+            ),
+        )
+        .await;
+        let not_reportable = dispatch(
+            &client,
+            req(
+                "r2",
+                "report_chat",
+                json!({"chat_id": 555_000_222, "reason": "spam"}),
+            ),
+        )
+        .await;
+        assert_eq!(
+            serde_json::to_value(&reported).unwrap(),
+            json!({"id": "r1", "ok": true, "result": {"chat_id": 555_000_111, "code": "reported"}})
+        );
+        assert_eq!(
+            serde_json::to_value(&not_reportable).unwrap(),
+            json!({"id": "r2", "ok": true, "result": {"chat_id": 555_000_222, "code": "not_reportable"}})
+        );
+        assert_eq!(*client.reported_chats.lock().unwrap(), vec![555_000_111]);
+    }
+
+    #[tokio::test]
+    async fn dispatch_carries_tdlibs_refusal_beside_the_refused_code() {
+        let client = MockClient {
+            known_senders: vec![555_000_111],
+            act_refusal: Some(crate::error::TdLibError {
+                code: 400,
+                message: "Can't block self".to_string(),
+            }),
+            ..MockClient::default()
+        };
+        let res = dispatch(
+            &client,
+            req(
+                "b1",
+                "block",
+                json!({"sender_id": 555_000_111, "block": true}),
+            ),
+        )
+        .await;
+        assert_eq!(
+            serde_json::to_value(&res).unwrap(),
+            json!({
+                "id": "b1",
+                "ok": false,
+                "code": "refused",
+                "tdlib": {"code": 400, "message": "Can't block self"},
+                "error": "block: TDLib did not block sender 555000111: Can't block self",
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_block_and_leave_chat_answer_their_codes() {
+        let client = MockClient {
+            known_senders: vec![555_000_111],
+            ..MockClient::default()
+        };
+        client.standings.lock().unwrap().insert(
+            -1_009_876_543_210,
+            crate::client::ChatStanding {
+                kind: crate::client::ChatTypeKind::Supergroup,
+                can_report_spam: true,
+                is_member: true,
+            },
+        );
+        let blocked = dispatch(
+            &client,
+            req(
+                "b2",
+                "block",
+                json!({"sender_id": 555_000_111, "block": false}),
+            ),
+        )
+        .await;
+        assert_eq!(
+            blocked.result,
+            Some(json!({"sender_id": 555_000_111, "code": "unblocked"}))
+        );
+        let leave = || {
+            req(
+                "l1",
+                "leave_chat",
+                json!({"chat_id": -1_009_876_543_210_i64}),
+            )
+        };
+        let left = dispatch(&client, leave()).await;
+        assert_eq!(
+            left.result,
+            Some(json!({"chat_id": -1_009_876_543_210_i64, "code": "left"}))
+        );
+        let again = dispatch(&client, leave()).await;
+        assert!(!again.ok);
+        assert_eq!(again.code.as_deref(), Some("not_a_member"));
+        assert_eq!(again.tdlib, None);
+    }
+
+    #[tokio::test]
     async fn dispatch_send_with_parse_mode_succeeds() {
         let client = MockClient::default();
         let res = dispatch(
@@ -1005,8 +1138,8 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_other_commands_still_ignore_unknown_args() {
-        // Only `send`, `react` and `delete_chat`, the three that change a
-        // chat, are strict. `whoami` in particular backs the container's
+        // Only the requests that change a chat (`send`, `react`,
+        // `delete_chat`, `report_chat`, `block`, `leave_chat`) are strict. `whoami` in particular backs the container's
         // health check, so tightening the rest has to be a conscious act.
         let client = MockClient::default();
         let res = dispatch(&client, req("11", "chats", json!({"limit": 5, "bogus": 1}))).await;
@@ -1376,6 +1509,9 @@ mod tests {
             "mark_read",
             "mark_unread",
             "delete_chat",
+            "report_chat",
+            "block",
+            "leave_chat",
             "auth",
             "a_command_added_later",
         ] {
