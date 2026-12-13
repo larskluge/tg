@@ -1,0 +1,56 @@
+# osv-scanner's dismissals for Cargo.lock (the nightly dep-scan reads them).
+#
+# zip 8.6.0: the fixes are in zip 9, a major bump tdlib-rs cannot take. tdlib-rs 1.4.0 (the newest)
+# and the 1.3.0 tg builds on both need zip ^8. Nor do these apply: zip runs only in tdlib-rs's
+# build script (`download-tdlib`), which reads one archive, tdlib-rs's own prebuilt TDLib, fetched
+# over HTTPS from its GitHub release, and writes each entry itself rather than through
+# `ZipArchive::extract`. tg never opens a zip: the binary links no zip code.
+# chrono 0.4.44: RUSTSEC-2026-0543 is an informational "unmaintained" notice, no vulnerability, and
+# no release fixes it; leaving chrono means moving tg's dates to jiff or time.
+# Each entry lapses on effectiveUntil, so dep-scan files it again and a worker checks for a
+# tdlib-rs on zip 9 (cargo tree -i zip) and for a chrono advisory that names a vulnerability.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0548" # GHSA-m665-v7pm-7grj: dual-header parser differential (zip cloaking)
+effectiveUntil = 2027-03-13
+reason = "fix needs zip 9, outside tdlib-rs's ^8; zip reads only tdlib-rs's own TDLib release archive at build time"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0369" # GHSA-4684-h2q9-2vcp: extract() applies Unix permissions through symlinks
+effectiveUntil = 2027-03-13
+reason = "fix needs zip 9, outside tdlib-rs's ^8; tdlib-rs never calls extract(), and reads only its own TDLib release archive at build time"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0547" # GHSA-9hj8-73fh-9963: legacy Shrink/Reduce/Implode decoder DoS
+effectiveUntil = 2027-03-13
+reason = "fix needs zip 9, outside tdlib-rs's ^8; zip reads only tdlib-rs's own TDLib release archive at build time"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0546" # GHSA-hjqx-j4rw-g7xv: extract() validates symlink targets lexically
+effectiveUntil = 2027-03-13
+reason = "fix needs zip 9, outside tdlib-rs's ^8; tdlib-rs never calls extract(), and reads only its own TDLib release archive at build time"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0429" # GHSA-q7v9-x93c-xqv3: unbounded symlink targets during extraction
+effectiveUntil = 2027-03-13
+reason = "fix needs zip 9, outside tdlib-rs's ^8; tdlib-rs never calls extract(), and reads only its own TDLib release archive at build time"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0367" # GHSA-vv5m-jxxh-4627: SUID/SGID bits kept during extraction
+effectiveUntil = 2027-03-13
+reason = "fix needs zip 9, outside tdlib-rs's ^8; tdlib-rs never calls extract(), and reads only its own TDLib release archive at build time"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0545" # GHSA-8hxf-qr8p-62x4: AES entry HMAC bypass on premature EOF
+effectiveUntil = 2027-03-13
+reason = "fix needs zip 9, outside tdlib-rs's ^8; zip reads only tdlib-rs's own TDLib release archive at build time"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0368" # GHSA-4v9h-p7m9-rh26: extract() creates symlinks pointing outside the destination
+effectiveUntil = 2027-03-13
+reason = "fix needs zip 9, outside tdlib-rs's ^8; tdlib-rs never calls extract(), and reads only its own TDLib release archive at build time"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543" # chrono is unmaintained
+effectiveUntil = 2027-03-13
+reason = "informational unmaintained notice, no vulnerability and no fixed release; leaving chrono is a move to jiff or time"
