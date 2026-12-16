@@ -16,7 +16,8 @@ A modern CLI tool for interacting with Telegram, built in Rust using [TDLib](htt
 - **Delete a chat** — `tg delete-chat` deletes a one-to-one chat for yourself, unless it holds a message later than the one you saw
 - **Report, block, leave** — `tg report-chat` reports a chat as spam from its "Report spam" bar, `tg block` blocks a sender (or `--unblock`s it), `tg leave-chat` leaves a group
 - **Long-lived server** — `tg serve` keeps a TDLib client warm so every other `tg <cmd>` skips cold start
-- **Live events** — `tg stream` prints new, edited and deleted messages from `tg serve` as they happen (machine use)
+- **Live events** — `tg stream` prints new, edited and deleted messages, and users' profile changes, from `tg serve` as they happen (machine use)
+- **Users** — `tg user <id>` looks up one user's name, usernames and, where Telegram shares it, phone number
 - **Bulk sync** — fetch new messages for multiple chats in a single session (machine use)
 - **JSON output** — pass `--json` to any command for machine-readable output
 
@@ -116,6 +117,9 @@ tg download --chat -1001666847309 --message 42 [--output-dir .] [--priority 16]
 # Search contacts
 tg search "John"
 
+# Look up one user by id: name, usernames and, where Telegram shares it, phone number
+tg user 123456789 [--json]
+
 # Manage read state
 tg mark-read "John Doe"
 tg mark-unread --id 123456789
@@ -131,7 +135,7 @@ tg leave-chat --chat -1001666847309
 # Run the long-lived server so other commands skip cold start
 tg serve
 
-# Follow message events from the running server, one JSON line each
+# Follow message events and users' profile changes from the running server, one JSON line each
 tg stream
 ```
 
@@ -239,7 +243,7 @@ The socket path is resolved in this order:
 
 `TG_SERVE_READ_SOCKET=/path` (since 0.21.0) binds a second socket beside the first, also `0600`,
 that serves only the reads: `whoami`, `chats`, `groups`, `unread`, `search`, `messages`,
-`message`, `download`, `sync` and `subscribe`. Every other `cmd` (`send`, `react`, `mark_read`,
+`message`, `user`, `download`, `sync` and `subscribe`. Every other `cmd` (`send`, `react`, `mark_read`,
 `mark_unread`, `delete_chat`, `report_chat`, `block`, `leave_chat`, and any added later) is answered there with `ok: false` and does
 nothing. A reader that must never write to a chat is given only this one, in a directory of its
 own, so it cannot reach the full socket: Mycelium on the server. Unset or empty, there is none; the
@@ -276,7 +280,7 @@ Only [`delete_chat`](#delete_chat-since-0170) and [`report_chat`, `block` and
 TDLib's own error beside it, `"tdlib": {"code": 400, "message": "…"}` (since 0.23.0). Every other
 failure has no `code`.
 
-`cmd` is one of: `whoami`, `chats`, `groups`, `unread`, `search`, `messages`, `message`, `send`, `react`, `download`, `mark_read`, `mark_unread`, `delete_chat`, `report_chat`, `block`, `leave_chat`, `sync`, `subscribe`. `args` field names are snake_case and match the corresponding CLI flags. The `result` shape matches each command's `--json` output today. `subscribe` is different: it turns the connection into an event stream — see [Live events](#live-events-subscribe-and-tg-stream-since-0110).
+`cmd` is one of: `whoami`, `chats`, `groups`, `unread`, `search`, `messages`, `message`, `user`, `send`, `react`, `download`, `mark_read`, `mark_unread`, `delete_chat`, `report_chat`, `block`, `leave_chat`, `sync`, `subscribe`. `args` field names are snake_case and match the corresponding CLI flags. The `result` shape matches each command's `--json` output today. `subscribe` is different: it turns the connection into an event stream — see [Live events](#live-events-subscribe-and-tg-stream-since-0110).
 
 `send` rejects unknown `args` keys rather than ignoring them:
 
@@ -631,13 +635,23 @@ reply, every line is an event frame, `{"event": <name>, "data": {...}}`:
 | `messages_deleted` | `{"chat_id": i64, "message_ids": [i64]}` | `updateDeleteMessages`, only when permanent and not merely a cache eviction |
 | `chat_last_message` | `{"chat_id": i64, "message_id": i64 \| null}` | `updateChatLastMessage`; `null` when TDLib no longer knows the last message, and while it does not, new messages can arrive without `new_message` |
 | `message_reactions` | `{"chat_id": i64, "message_id": i64}` | `updateMessageInteractionInfo` (since 0.12.0): the message's reactions may have changed |
+| `user_profile` | the user's profile, as [`user`](#one-user-user-since-0240) answers it | `updateUser` (since 0.24.0): a user TDLib hands out for the first time, or one whose data changed |
 | `lagged` | `{"skipped": u64}` | this subscriber fell more than 1024 updates behind and lost `skipped` of them |
 | `heartbeat` | `{}` | every 30 s |
 
-An event is a **doorbell, not a record**: it names a chat and a message and carries no content.
-Fetch what changed with `sync`, or with [`message`](#one-message-message-since-0120) when it lies
-below your cursor. A missed event costs latency, never data — after `lagged`, and after
+A message's event is a **doorbell, not a record**: it names a chat and a message and carries no
+content. Fetch what changed with `sync`, or with [`message`](#one-message-message-since-0120) when
+it lies below your cursor. A missed event costs latency, never data — after `lagged`, and after
 connecting, re-sync every chat you follow.
+
+`user_profile` is the one record: the profile itself, so a consumer needs no second read for it.
+TDLib sends `updateUser` before it first hands out a user's id, so loading chats and messages rings
+one for each user they bring in, and again whenever anything of the user's changes, a photo or an
+emoji status too: compare with what you hold. A deleted account rings with both names `""` and no
+usernames. TDLib's placeholder for a user it knows nothing of but the id (`userTypeUnknown`) rings
+nothing: the user's own update follows once TDLib loads it. A `user_profile` lost to `lagged` is
+lost until that user's next change; read the users you hold again with
+[`user`](#one-user-user-since-0240) where you must be current.
 
 - A subscription never waits on the server's TDLib lock, so a long `download` or `sync` does not
   delay events.
@@ -678,7 +692,36 @@ process's stdin when its client disconnects, but conmon keeps accepting its stdo
 the stdin rule an orphaned `tg stream` would run forever.
 
 A `tg serve` older than 0.11.0 answers `unknown command: subscribe`; an older `tg` has no
-`stream` subcommand at all.
+`stream` subcommand at all. One older than 0.24.0 rings no `user_profile`.
+
+### One user: `user` (since 0.24.0)
+
+`user` reads one user by id, in the shape a `user_profile` event carries, so one parser reads both:
+
+```bash
+tg user 555000111 --json
+# {"id": 555000111, "first_name": "Olga", "last_name": "Marsh", "usernames": ["olga_marsh", "olga_m"], "phone_number": "15555550147"}
+```
+
+```json
+{"id": "1", "cmd": "user", "args": {"user_id": 555000111}}
+-> {"id": "1", "ok": true, "result": {"id": 555000111, "first_name": "Olga", "last_name": "Marsh", "usernames": ["olga_marsh", "olga_m"], "phone_number": "15555550147"}}
+-> {"id": "1", "ok": false, "code": "not_found", "error": "user: Telegram's client here does not know user 555000111 (User not found)"}
+```
+
+| key | |
+|---|---|
+| `id` | the user's id |
+| `first_name`, `last_name` | the name the user set; `last_name` is `""` when there is none, both are `""` for a deleted account |
+| `usernames` | the active usernames in TDLib's order, the first the one Telegram shows; always there, `[]` when there are none |
+| `phone_number` | as Telegram gives it; absent, never `""`, where Telegram does not share it with this account |
+
+- An id TDLib does not know, or one that names no user, answers `code: not_found` and changes
+  nothing; `tg user` prints the error and exits 1. Any other refusal is `code: refused` with TDLib's
+  error beside it as `tdlib`.
+- It is a read: on the read socket too. TDLib answers from what it holds and asks Telegram only for
+  a user it knows from a message alone, for at most 10 s.
+- A `tg serve` older than 0.24.0 answers `unknown command: user`.
 
 ### One message: `message` (since 0.12.0)
 

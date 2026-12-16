@@ -76,10 +76,12 @@ After the ack the connection carries only event frames, one JSON object per line
 | `messages_deleted` | `{"chat_id": i64, "message_ids": [i64]}` | `updateDeleteMessages` with `is_permanent && !from_cache` |
 | `chat_last_message` | `{"chat_id": i64, "message_id": i64 \| null}` | `updateChatLastMessage` |
 | `message_reactions` | `{"chat_id": i64, "message_id": i64}` | `updateMessageInteractionInfo` (since 0.12.0) |
+| `user_profile` | `{"id": i64, "first_name": str, "last_name": str, "usernames": [str], "phone_number"?: str}` | `updateUser` but for `userTypeUnknown` (since 0.24.0) |
 | `lagged` | `{"skipped": u64}` | the subscriber fell behind the update channel |
 | `heartbeat` | `{}` | every 30 s |
 
-- **A frame is a doorbell, not a record.** It names a chat and a message and carries no content; a consumer fetches what changed with `sync`, or with `message` when the message lies below its cursor. A frame it never saw costs latency, never data, so `lagged` says only how many updates were lost, and the answer to it is a re-sync.
+- **A message's frame is a doorbell, not a record.** It names a chat and a message and carries no content; a consumer fetches what changed with `sync`, or with `message` when the message lies below its cursor. A frame it never saw costs latency, never data, so `lagged` says only how many updates were lost, and the answer to it is a re-sync.
+- **`user_profile` is the one record**: the user's profile itself, in the shape the `user` command answers, so one parser reads both. `usernames` is always there (`[]` for none) and in TDLib's order; `phone_number` is absent, never `""`, where Telegram does not share it. It rings on every `updateUser`, which TDLib sends before it first hands out a user's id and whenever anything of the user's changes (a photo, an emoji status), so a consumer compares; a deleted account rings with empty names. TDLib's `userTypeUnknown` placeholder (the id alone) rings nothing. One lost to `lagged` is lost until the user's next change: re-read with `user`.
 - **`new_message.message_id`** can be the temporary id of a message this account is still sending. The confirmed id arrives as `chat_last_message`.
 - **One edit usually raises both** `updateMessageContent` and `updateMessageEdited`, so it arrives as two `message_edited` frames.
 - **`messages_deleted`** is sent only for `is_permanent && !from_cache`. A non-permanent deletion means the messages became inaccessible and a cache deletion means TDLib evicted them; both describe messages that still exist.
@@ -205,6 +207,7 @@ The server accepts every subcommand whose handler talks to TDLib:
 | `search`      | `SearchRequest`       | `Vec<ContactInfo>`            |
 | `messages`    | `MessagesRequest`     | `Vec<MessageInfo>`            |
 | `message`     | `MessageRequest`      | `MessageInfo` (since 0.12.0)  |
+| `user`        | `UserRequest`         | `UserProfile` (since 0.24.0)  |
 | `send`        | `SendRequest`         | `SendResult`                  |
 | `react`       | `ReactRequest`        | `ReactResult` (since 0.12.0)  |
 | `download`    | `DownloadRequest`     | `DownloadReport`              |
@@ -327,7 +330,7 @@ Unchanged. `output.rs::print_chats_table`, `print_messages_table`, `print_output
 - Streaming responses (multiple frames per request id). All responses are single frames. (`subscribe` answers with one ack; the event frames after it carry no `id`.)
 - TLS / authentication on the socket itself. Filesystem permissions (`0600`) are the access boundary.
 - Cross-host or network transports. Unix socket only.
-- ~~Update notifications~~ — in scope since 0.11.0, see [Event frames](#event-frames-subscribe-since-0110). Still out of scope: event content (frames carry ids only), per-subscription filters, and `openChat` to widen what supergroups and channels report.
+- ~~Update notifications~~ — in scope since 0.11.0, see [Event frames](#event-frames-subscribe-since-0110). Still out of scope: a message's content in its event (message frames carry ids only; `user_profile` carries the profile since 0.24.0), per-subscription filters, and `openChat` to widen what supergroups and channels report.
 - Machine-readable error codes / typed error envelopes. Strings only in v1.
 - Automatic server startup (no systemd unit, no launchd plist). Operator runs `tg serve` themselves (or via the container's entrypoint).
 - Hot reload / re-auth without restart. Re-running `tg auth` requires stopping `tg serve` first.

@@ -12,10 +12,11 @@ use tdlib_rs::enums::Update;
 use crate::client::TelegramClient;
 use crate::commands::{
     block, chats, delete_chat, download, groups, leave_chat, mark_read, mark_unread, message,
-    messages, react, report_chat, search, send, sync, unread, whoami,
+    messages, react, report_chat, search, send, sync, unread, user, whoami,
 };
 use crate::credentials::tg_data_dir;
 use crate::error::{Result, TdLibError, TgError};
+use crate::user_profile::UserProfile;
 
 /// Resolve the Unix socket path for `tg serve`.
 ///
@@ -64,6 +65,7 @@ pub const READ_COMMANDS: &[&str] = &[
     "search",
     "messages",
     "message",
+    "user",
     "download",
     "sync",
     SUBSCRIBE_CMD,
@@ -196,11 +198,12 @@ pub fn subscribe_ack(id: serde_json::Value) -> ResponseEnvelope {
 /// An unsolicited frame on a subscribed connection, in the shape the protocol
 /// reserved for them: `{"event": "<name>", "data": {...}}`, one per line.
 ///
-/// A frame is a doorbell, not a record: it names a chat and a message and
-/// carries no content. A consumer that wants the message fetches it (`sync`,
-/// or `message` for one that lies below its cursor), so a frame it missed
-/// costs latency, never data — which is why `lagged` reports only how many
-/// were skipped.
+/// A message's frame is a doorbell, not a record: it names a chat and a
+/// message and carries no content. A consumer that wants the message fetches
+/// it (`sync`, or `message` for one that lies below its cursor), so a frame it
+/// missed costs latency, never data — which is why `lagged` reports only how
+/// many were skipped. `user_profile` is the one record: the profile itself, in
+/// the shape `user` answers.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub enum StreamEvent {
@@ -228,6 +231,14 @@ pub enum StreamEvent {
     /// reply count, so a consumer compares the reactions it reads (`message`)
     /// with the ones it holds.
     MessageReactions { chat_id: i64, message_id: i64 },
+    /// `updateUser`: TDLib sends one before it first hands out a user's id
+    /// and again whenever anything of the user's changes, so it also rings
+    /// for a photo or an emoji status. Not for `userTypeUnknown`, TDLib's
+    /// placeholder for a user it knows nothing of but the id: its empty names
+    /// are no profile, and the user's own update follows once TDLib loads it.
+    /// After `lagged`, a consumer that must be current reads the users it
+    /// holds again (`user`).
+    UserProfile(UserProfile),
     /// The subscriber fell behind the update channel and `skipped` updates
     /// were dropped for it. Any of them may have been an event.
     Lagged { skipped: u64 },
@@ -269,6 +280,9 @@ impl StreamEvent {
                 chat_id: u.chat_id,
                 message_id: u.message_id,
             }),
+            Update::User(u) if !matches!(u.user.r#type, tdlib_rs::enums::UserType::Unknown) => {
+                Some(Self::UserProfile(UserProfile::from_user(&u.user)))
+            }
             _ => None,
         }
     }
@@ -320,6 +334,7 @@ pub async fn dispatch<C: TelegramClient>(client: &C, env: RequestEnvelope) -> Re
         "search" => execute(env.args, |r| search::handle(client, r)).await,
         "messages" => execute(env.args, |r| messages::handle(client, r)).await,
         "message" => execute(env.args, |r| message::handle(client, r)).await,
+        "user" => execute(env.args, |r| user::handle(client, r)).await,
         "send" => execute(env.args, |r| send::handle(client, r)).await,
         "react" => execute(env.args, |r| react::handle(client, r)).await,
         "download" => execute(env.args, |r| download::handle(client, r)).await,
@@ -374,6 +389,7 @@ where
 mod tests {
     use super::*;
     use crate::client::mock::MockClient;
+    use crate::user_profile::fixtures::tdlib_user;
     use serde_json::json;
     use tdlib_rs::enums::Update;
 
@@ -1364,11 +1380,93 @@ mod tests {
         );
     }
 
+    /// A fictional user.
+    const OLGA: i64 = 555_000_111;
+
+    #[test]
+    fn a_users_update_rings_user_profile_with_the_profile_itself() {
+        let u = Update::User(tdlib_rs::types::UpdateUser {
+            user: tdlib_user(
+                OLGA,
+                "Olga",
+                "Marsh",
+                Some(&["olga_marsh", "olga_m"]),
+                "15555550147",
+            ),
+        });
+        assert_eq!(
+            StreamEvent::from_update(&u),
+            Some(StreamEvent::UserProfile(UserProfile {
+                id: OLGA,
+                first_name: "Olga".to_string(),
+                last_name: "Marsh".to_string(),
+                usernames: vec!["olga_marsh".to_string(), "olga_m".to_string()],
+                phone_number: Some("15555550147".to_string()),
+            }))
+        );
+    }
+
+    #[test]
+    fn a_user_tdlib_knows_nothing_of_rings_nothing() {
+        // `get_update_unknown_user_object` (td/telegram/UserManager.cpp): the
+        // id alone, names empty, no usernames. Rung as a profile it would
+        // wipe the one a consumer holds.
+        let mut user = tdlib_user(OLGA, "", "", None, "");
+        user.r#type = tdlib_rs::enums::UserType::Unknown;
+        let u = Update::User(tdlib_rs::types::UpdateUser { user });
+        assert_eq!(StreamEvent::from_update(&u), None);
+    }
+
+    #[test]
+    fn a_deleted_account_rings_with_its_names_gone() {
+        // Telegram keeps nothing of a deleted account but its id: the profile
+        // a consumer holds follows it.
+        let mut user = tdlib_user(OLGA, "", "", None, "");
+        user.r#type = tdlib_rs::enums::UserType::Deleted;
+        let u = Update::User(tdlib_rs::types::UpdateUser { user });
+        assert_eq!(
+            StreamEvent::from_update(&u),
+            Some(StreamEvent::UserProfile(UserProfile {
+                id: OLGA,
+                first_name: String::new(),
+                last_name: String::new(),
+                usernames: vec![],
+                phone_number: None,
+            }))
+        );
+    }
+
+    #[test]
+    fn the_user_profile_frame_is_the_shape_user_answers() {
+        // One parser for both: the event's data is byte for byte what the
+        // `user` command answers for the same TDLib user.
+        let user = tdlib_user(OLGA, "Olga", "", None, "");
+        let event = StreamEvent::from_update(&Update::User(tdlib_rs::types::UpdateUser {
+            user: user.clone(),
+        }))
+        .unwrap();
+        assert_eq!(
+            frame(&event),
+            json!({"event": "user_profile", "data": serde_json::to_value(UserProfile::from_user(&user)).unwrap()})
+        );
+        // And without a phone Telegram shares, the key is absent, not empty.
+        assert_eq!(
+            frame(&event),
+            json!({"event": "user_profile", "data": {"id": OLGA, "first_name": "Olga", "last_name": "", "usernames": []}})
+        );
+    }
+
     #[test]
     fn unrelated_updates_ring_nothing() {
         for u in [
             json!({"@type": "updateConnectionState", "state": {"@type": "connectionStateReady"}}),
             json!({"@type": "updateChatTitle", "chat_id": CHAT, "title": "x"}),
+            // Online and offline: the profile has not changed.
+            json!({
+                "@type": "updateUserStatus",
+                "user_id": OLGA,
+                "status": {"@type": "userStatusOnline", "expires": 1_759_190_600},
+            }),
             json!({
                 "@type": "updateChatReadInbox",
                 "chat_id": CHAT,
@@ -1440,6 +1538,22 @@ mod tests {
             json!({"event": "message_reactions", "data": {"chat_id": CHAT, "message_id": 5_i64 << 20}})
         );
         assert_eq!(
+            frame(&StreamEvent::UserProfile(UserProfile {
+                id: OLGA,
+                first_name: "Olga".to_string(),
+                last_name: "Marsh".to_string(),
+                usernames: vec!["olga_marsh".to_string()],
+                phone_number: Some("15555550147".to_string()),
+            })),
+            json!({"event": "user_profile", "data": {
+                "id": OLGA,
+                "first_name": "Olga",
+                "last_name": "Marsh",
+                "usernames": ["olga_marsh"],
+                "phone_number": "15555550147",
+            }})
+        );
+        assert_eq!(
             frame(&StreamEvent::Lagged { skipped: 17 }),
             json!({"event": "lagged", "data": {"skipped": 17}})
         );
@@ -1496,6 +1610,7 @@ mod tests {
             "search",
             "messages",
             "message",
+            "user",
             "download",
             "sync",
             "subscribe",

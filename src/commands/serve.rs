@@ -877,6 +877,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn user_profiles_ring_beside_message_events_which_stay_as_they_were() {
+        use crate::user_profile::fixtures::tdlib_user;
+
+        let (tx, rx) = broadcast::channel(16);
+        let (_stop, shutdown) = watch::channel(false);
+        let (server, client) = tokio::io::duplex(4096);
+        let sub = tokio::spawn(async move {
+            let (mut peer, mut write) = tokio::io::split(server);
+            run_subscription(rx, &mut peer, &mut write, NO_HEARTBEAT, shutdown).await
+        });
+
+        // A fictional user whose username changed, between two edits.
+        let olga = tdlib_user(555_000_111, "Olga", "Marsh", Some(&["olga_m"]), "");
+        tx.send(edited(-100, 2 << 20)).unwrap();
+        tx.send(Update::User(tdlib_rs::types::UpdateUser { user: olga }))
+            .unwrap();
+        tx.send(edited(-100, 3 << 20)).unwrap();
+
+        let mut lines = BufReader::new(client);
+        assert_eq!(next_frame(&mut lines).await, edited_frame(-100, 2 << 20));
+        assert_eq!(
+            next_frame(&mut lines).await,
+            serde_json::json!({"event": "user_profile", "data": {
+                "id": 555_000_111,
+                "first_name": "Olga",
+                "last_name": "Marsh",
+                "usernames": ["olga_m"],
+            }})
+        );
+        assert_eq!(next_frame(&mut lines).await, edited_frame(-100, 3 << 20));
+
+        drop(lines);
+        tokio::time::timeout(Duration::from_secs(5), sub)
+            .await
+            .expect("the subscription ends when the peer closes")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn subscribe_acks_then_streams_events_without_the_client_lock() {
         use crate::client::mock::MockClient;
         use tempfile::TempDir;
@@ -939,7 +979,16 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let full = dir.path().join("full.sock");
         let read = dir.path().join("read.sock");
-        let client = Arc::new(Mutex::new(MockClient::default()));
+        let client = Arc::new(Mutex::new(MockClient {
+            users: vec![crate::user_profile::UserProfile {
+                id: 555_000_111,
+                first_name: "Olga".to_string(),
+                last_name: "Marsh".to_string(),
+                usernames: vec![],
+                phone_number: None,
+            }],
+            ..MockClient::default()
+        }));
         let (subscriptions, _updates, _stop_subscriptions) = subscriptions();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(accept_until(
@@ -978,6 +1027,12 @@ mod tests {
         // The reads it serves, the event stream among them.
         let chats = ask(&read, r#"{"id":"c","cmd":"chats","args":{}}"#).await;
         assert_eq!(chats["ok"], true, "{chats}");
+        let user = ask(
+            &read,
+            r#"{"id":"w","cmd":"user","args":{"user_id":555000111}}"#,
+        )
+        .await;
+        assert_eq!(user["result"]["first_name"], "Olga", "{user}");
         let subscribed = ask(&read, r#"{"id":"1","cmd":"subscribe","args":{}}"#).await;
         assert_eq!(subscribed["result"]["subscribed"], true, "{subscribed}");
 

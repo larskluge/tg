@@ -8,7 +8,7 @@ use tg::cli::{Cli, Command};
 use tg::client::TdLibClient;
 use tg::commands::{
     auth_status, block, chats, delete_chat, download, groups, leave_chat, mark_read, mark_unread,
-    message, messages, react, report_chat, search, send, serve, sync, unread, whoami,
+    message, messages, react, report_chat, search, send, serve, sync, unread, user, whoami,
 };
 use tg::credentials::{self, ApiCredentials, BotEntry, CredentialsFile};
 use tg::error::{Result, TgError};
@@ -19,6 +19,7 @@ use tg::output::{
 };
 use tg::resolve;
 use tg::serve_client;
+use tg::user_profile::UserProfile;
 use tokio::net::UnixStream;
 
 #[tokio::main]
@@ -210,6 +211,11 @@ async fn route_via_serve(command: Command, stream: UnixStream, format: OutputFor
             let req = message::MessageRequest::from(args);
             let msg: MessageInfo = serve_client::send_request(stream, "message", req).await?;
             print_output(format, &msg);
+        }
+        Command::User(args) => {
+            let req = user::UserRequest::from(args);
+            let profile: UserProfile = serve_client::send_request(stream, "user", req).await?;
+            print_output(format, &profile);
         }
         Command::Send(args) => {
             // Bot sends are filtered out before route_via_serve.
@@ -596,6 +602,12 @@ async fn run_command(
             client.start().await?;
             let info = whoami::whoami(client).await?;
             print_output(format, &info);
+        }
+
+        Command::User(args) => {
+            client.start().await?;
+            let profile = user::handle(client, user::UserRequest::from(args)).await?;
+            print_output(format, &profile);
         }
 
         Command::MarkRead(args) => {

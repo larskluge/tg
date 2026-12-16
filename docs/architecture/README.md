@@ -18,8 +18,9 @@ moves to another TDLib.
   contact's usernames, and `reply_to`.
 - [sending.md](sending.md): TDLib's HTML and MarkdownV2 parse modes, an explicit `null`,
   attachments, a partial album, one file, and a voice note.
-- [serve.md](serve.md): subscriptions (`subscribe`, `tg stream`), the read socket, reporting,
-  blocking and leaving (`report_chat`, `block`, `leave_chat`), and serve request strictness.
+- [serve.md](serve.md): subscriptions (`subscribe`, `tg stream`), users' profiles
+  (`user_profile`, `user`), the read socket, reporting, blocking and leaving (`report_chat`,
+  `block`, `leave_chat`), and serve request strictness.
 - [reactions.md](reactions.md): listing, ringing and sending reactions, and the reaction poll.
 
 The notes behind the tests that talk to a real TDLib are in

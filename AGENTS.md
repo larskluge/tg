@@ -52,9 +52,12 @@ GitHub issues moved here as `tg-gh<N>`, keeping their numbers). Storage, the Dol
   (`StreamEvent::from_update` is the one TDLib-update → event mapping)
 - `serve_client.rs` - The CLI's side of the socket: one request per connection, plus `stream` for
   `tg stream`
+- `user_profile.rs` - `UserProfile`, one user's name, usernames and phone: the one shape of `tg
+  user` and the `user_profile` event
 
-`tests/serve_integration.rs` runs the serve protocol over real sockets against a stub server;
-`tests/agents_md.rs` keeps this file small ("Docs").
+`tests/serve_integration.rs` runs the serve protocol over real sockets against a stub server, and
+the `tg` binary against it; `tests/mycelium_stream_contract.rs` reads Mycelium's stream consumer
+beside the events tg rings; `tests/agents_md.rs` keeps this file small ("Docs").
 
 **Session storage:** `dirs::data_dir()/tg` (typically `~/Library/Application Support/tg` on macOS
 and `~/.local/share/tg` on Linux), including `credentials.json`
@@ -72,8 +75,8 @@ and `~/.local/share/tg` on Linux), including `credentials.json`
 - **One seam per shape; change it there and nowhere else**: `extract_message_data` writes a
   message's `text` and `marks`, `reply_in_chat` reads `reply_to`, `reactions::listed_reactions`
   reads `interaction_info.reactions`, `chat_type_kind` reads `is_channel`,
-  `StreamEvent::from_update` maps TDLib updates to frames, `VoiceNote::tdlib_waveform` writes a
-  waveform.
+  `StreamEvent::from_update` maps TDLib updates to frames, `UserProfile::from_user` reads a TDLib
+  user, `VoiceNote::tdlib_waveform` writes a waveform.
 - **Entity offsets come from TDLib**: always `parse_text_entities`, never hand-rolled UTF-16
   offsets; under `HTML`, escape `&`, `<` and `>` unconditionally
   ([sending.md](docs/architecture/sending.md)).
@@ -252,6 +255,7 @@ echo '{"123": 42, "-1001666847309": 89508544512}' | tg sync [--limit 1000]
 echo '{"123": 0, "-1001666847309": 0}' | tg sync --reconcile-days 7
 echo '{"123": 42, "-1001666847309": 0}' | tg sync --oldest-first --limit 100
 echo '{"123": 42}' | tg sync --oldest-first --report-deleted
+tg user 123456789 [--json]     # one user: name, usernames, phone where Telegram shares it
 tg stream                      # NDJSON events from a running `tg serve`; never starts its own client
 ```
 

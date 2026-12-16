@@ -15,6 +15,7 @@ pub mod reactions;
 pub mod resolve;
 pub mod serve;
 pub mod serve_client;
+pub mod user_profile;
 
 pub use cli::{Cli, Command};
 pub use client::{TdLibClient, TelegramClient};

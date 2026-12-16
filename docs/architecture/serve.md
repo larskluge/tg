@@ -43,6 +43,32 @@ are a contract with Mycelium's Telegram consumer (its spec:
   tokio's `stdin()` cannot be cancelled and would hold the runtime's shutdown — and so the exit
   after `tg serve closed the stream` — until stdin closed.
 
+**Users' profiles (`user_profile` and `user`, since 0.24.0):** for Mycelium, which keeps each
+Telegram account's usernames, phone number and own name, fresh by events rather than by asking
+again on a clock. One shape, `user_profile::UserProfile`, for the event and the lookup, written by
+`UserProfile::from_user` alone; its keys are in the README → *One user*. Read from `td_api.tl` (as
+tdlib-rs 1.3.0 pins it) and TDLib's source at `11e254af` (1.8.61, `td/telegram/UserManager.cpp`),
+not measured: what follows needs no account to show.
+
+- **The one frame that is a record.** The other frames ring a doorbell; this one carries the
+  profile, so Mycelium needs no `user` read per change. A frame lost to `lagged` is lost until the
+  user's next change, which is why `user` exists beside it.
+- **When TDLib sends `updateUser`:** before it first hands out a user's id (`td_api.tl`), so
+  every load that brings users in rings for each, and whenever any field of the user changes,
+  photo and emoji status included: a frame is no sign the name or a username changed.
+- **`userTypeUnknown` rings nothing.** `get_user_id_object` sends a placeholder for a user it has
+  no information on, the id alone with empty names (`get_update_unknown_user_object`); as a
+  profile it would wipe what a consumer holds. A deleted account (`userTypeDeleted`) does ring,
+  its names empty, since that is what Telegram keeps of it.
+- **`getUser` reads, offline for an account that is no bot.** `UserManager::get_user` answers
+  from memory or TDLib's database; only a user known from a message alone is asked of Telegram
+  (`get_user_queries_`). `TdLibClient::get_user` bounds the wait at 10 s, since `tg serve` holds
+  its client lock meanwhile. Unknown: 400 "User not found"; an id naming no user: 400 "Invalid user
+  identifier". Both are `not_found`. It changes nothing, so it is on `serve::READ_COMMANDS`.
+- **Mycelium's side.** `tests/mycelium_stream_contract.rs` reads Mycelium's stream consumer from
+  `~/code/mycelium` where it is checked out and fails when the two name different events, or when
+  an event tg rings would reach neither a handler nor its catch-all.
+
 **The read socket (`TG_SERVE_READ_SOCKET`, since 0.21.0):** a second listener for readers that
 must never write to a chat (Mycelium on the server, whose container parses every inbound message,
 so an RCE there must not reach `send`). What the code relies on:

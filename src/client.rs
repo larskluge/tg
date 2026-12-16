@@ -20,6 +20,7 @@ use crate::parse_mode::ParseMode;
 use crate::reaction_changes::{Answer, Answered, ReactionChange, ReactionChanges};
 use crate::reaction_poll;
 use crate::reactions::{self, CustomEmoji};
+use crate::user_profile::UserProfile;
 
 // Direct FFI to TDLib's synchronous log functions (not exposed by tdlib-rs)
 #[link(name = "tdjson")]
@@ -308,6 +309,12 @@ pub trait TelegramClient: Send + Sync {
 
     async fn get_me(&self) -> Result<crate::output::UserInfo>;
 
+    /// One user's profile: `getUser`, offline for an account that is no bot,
+    /// bounded by `USER_READ_TIMEOUT_SECS`. TDLib's refusal is
+    /// [`TgError::TdLibRefused`]: 400 "User not found" for a user it does not
+    /// know ([`is_unknown_user`]).
+    async fn get_user(&self, user_id: i64) -> Result<UserProfile>;
+
     async fn mark_chat_as_read(&self, chat_id: i64) -> Result<()>;
     async fn mark_chat_as_unread(&self, chat_id: i64) -> Result<()>;
 }
@@ -376,6 +383,11 @@ const CHAT_ACT_TIMEOUT_SECS: u64 = 20;
 /// once, and fetches a message it does not hold over the network: that is the
 /// wait this bounds.
 const MESSAGE_READ_TIMEOUT_SECS: u64 = 10;
+
+/// Maximum seconds to read one user. `getUser` answers from TDLib's own state,
+/// or its database, for any user it has seen; it asks Telegram only for one
+/// it knows from a message alone, and this bounds that wait.
+const USER_READ_TIMEOUT_SECS: u64 = 10;
 
 /// Maximum seconds to learn which emoji a custom emoji stands for. TDLib
 /// answers from its cache once it has seen one and asks Telegram the first
@@ -1449,14 +1461,7 @@ trait UserUsernames: Send + Sync {
 #[async_trait]
 impl UserUsernames for TdLibClient {
     async fn active_usernames(&self, user_id: i64) -> Result<Vec<String>> {
-        let client_id = self.get_client_id().await?;
-        let user = tdlib_rs::functions::get_user(user_id, client_id)
-            .await
-            .map_err(|e| TgError::TdLib(e.message))?;
-        Ok(unwrap_user(user)
-            .usernames
-            .map(|u| u.active_usernames)
-            .unwrap_or_default())
+        Ok(self.get_user(user_id).await?.usernames)
     }
 }
 
@@ -1768,6 +1773,17 @@ pub fn is_unknown_sender(e: &TdLibError) -> bool {
         && matches!(
             e.message.as_str(),
             "Unknown user identifier specified" | "Unknown chat identifier specified"
+        )
+}
+
+/// `getUser`'s error for a user TDLib does not know, or an id that names no
+/// user at all (`UserManager::get_user`, `get_input_user`,
+/// `td/telegram/UserManager.cpp`).
+pub fn is_unknown_user(e: &TdLibError) -> bool {
+    e.code == 400
+        && matches!(
+            e.message.as_str(),
+            "User not found" | "Invalid user identifier"
         )
 }
 
@@ -4573,6 +4589,19 @@ impl TelegramClient for TdLibClient {
         })
     }
 
+    async fn get_user(&self, user_id: i64) -> Result<UserProfile> {
+        let client_id = self.get_client_id().await?;
+        let read = tdlib_rs::functions::get_user(user_id, client_id);
+        let timeout = tokio::time::Duration::from_secs(USER_READ_TIMEOUT_SECS);
+        match tokio::time::timeout(timeout, read).await {
+            Ok(Ok(user)) => Ok(UserProfile::from_user(&unwrap_user(user))),
+            Ok(Err(e)) => Err(tdlib_refused(e)),
+            Err(_) => Err(TgError::Other(format!(
+                "user {user_id} could not be read within {USER_READ_TIMEOUT_SECS}s"
+            ))),
+        }
+    }
+
     async fn mark_chat_as_read(&self, chat_id: i64) -> Result<()> {
         let client_id = self.get_client_id().await?;
 
@@ -4917,6 +4946,11 @@ pub mod mock {
         pub reaction_changes: Arc<ReactionChanges>,
         /// Tracks how many times `get_message` has been called
         pub get_message_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// The users TDLib knows; `get_user` refuses any other as TDLib does
+        /// (400 "User not found").
+        pub users: Vec<UserProfile>,
+        /// When set, `get_user` is refused with this as TDLib's error.
+        pub user_refusal: Option<TdLibError>,
     }
 
     /// What the mock lists for `scope`: Main's rows as given, or both lists'
@@ -5120,6 +5154,8 @@ pub mod mock {
                 telegram_answers: None,
                 reaction_changes: Arc::new(ReactionChanges::default()),
                 get_message_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                users: vec![],
+                user_refusal: None,
                 messages: vec![
                     MessageInfo {
                         id: 1,
@@ -5642,6 +5678,26 @@ pub mod mock {
                 username: Some("johndoe".to_string()),
                 phone: Some("+1234567890".to_string()),
             })
+        }
+
+        async fn get_user(&self, user_id: i64) -> Result<UserProfile> {
+            if let Some(tdlib) = &self.user_refusal {
+                return Err(TgError::TdLibRefused {
+                    message: tdlib.message.clone(),
+                    tdlib: tdlib.clone(),
+                });
+            }
+            self.users
+                .iter()
+                .find(|u| u.id == user_id)
+                .cloned()
+                .ok_or_else(|| TgError::TdLibRefused {
+                    message: "User not found".to_string(),
+                    tdlib: TdLibError {
+                        code: 400,
+                        message: "User not found".to_string(),
+                    },
+                })
         }
 
         async fn mark_chat_as_read(&self, _chat_id: i64) -> Result<()> {

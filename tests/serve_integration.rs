@@ -526,3 +526,105 @@ async fn try_connect_returns_none_when_path_missing() {
     let result = UnixStream::connect(&missing).await;
     assert!(result.is_err(), "connecting to missing socket should fail");
 }
+
+/// The `tg` binary, its `tg serve` the stand-in at `socket`, its stdin held
+/// open (`tg stream` ends on stdin's EOF) until it exits.
+async fn run_tg(socket: &Path, args: &[&str]) -> std::process::Output {
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_tg"))
+        .args(args)
+        .env("TG_SERVE_SOCKET", socket)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(20), child.wait_with_output())
+        .await
+        .expect("tg exits within 20s")
+        .unwrap();
+    drop(stdin);
+    output
+}
+
+/// A fictional user's profile as `tg serve` answers `user` and rings
+/// `user_profile`.
+const OLGA: &str = r#"{"id":555000111,"first_name":"Olga","last_name":"Marsh","usernames":["olga_marsh","olga_m"],"phone_number":"15555550147"}"#;
+
+#[tokio::test]
+async fn tg_user_prints_the_profile_serve_answers() {
+    let dir = TempDir::new().unwrap();
+    let path = sock_path(&dir, "user.sock");
+    let server_path = path.clone();
+    let server = tokio::spawn(async move {
+        stub_server(&server_path, |req| {
+            assert_eq!(req.cmd, "user");
+            assert_eq!(req.args, serde_json::json!({"user_id": 555000111}));
+            ResponseEnvelope::ok(req.id.clone(), serde_json::from_str(OLGA).unwrap())
+        })
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let out = run_tg(&path, &["user", "555000111", "--json"]).await;
+    assert!(out.status.success(), "{out:?}");
+    let printed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        printed,
+        serde_json::from_str::<serde_json::Value>(OLGA).unwrap()
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn tg_user_fails_for_a_user_serve_does_not_know() {
+    let dir = TempDir::new().unwrap();
+    let path = sock_path(&dir, "unknown.sock");
+    let server_path = path.clone();
+    let server = tokio::spawn(async move {
+        stub_server(&server_path, |req| {
+            ResponseEnvelope::refused(
+                req.id.clone(),
+                "not_found",
+                "user: Telegram's client here does not know user 555000999 (User not found)",
+            )
+        })
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let out = run_tg(&path, &["user", "555000999", "--json"]).await;
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("does not know user 555000999"), "{stderr}");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn tg_stream_json_prints_user_profile_lines_beside_message_events() {
+    let dir = TempDir::new().unwrap();
+    let path = sock_path(&dir, "profiles.sock");
+    let server_path = path.clone();
+    let profile = format!(r#"{{"event":"user_profile","data":{OLGA}}}"#);
+    let frames = [
+        FRAMES[0].to_string(),
+        profile.clone(),
+        FRAMES[1].to_string(),
+    ];
+    let server = tokio::spawn(async move {
+        let frames: Vec<&str> = frames.iter().map(String::as_str).collect();
+        stub_subscribe_server(&server_path, subscribed(), &frames, false).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let out = run_tg(&path, &["stream", "--json"]).await;
+    // The stand-in closes the stream after its frames, which `tg stream`
+    // reports as a failure.
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!("{}\n{profile}\n{}\n", FRAMES[0], FRAMES[1])
+    );
+    assert_eq!(server.await.unwrap().cmd, "subscribe");
+}

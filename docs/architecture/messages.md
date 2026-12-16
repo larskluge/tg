@@ -46,8 +46,9 @@ TDLib's `contact` (`td_api.tl`) holds `phone_number`, `first_name`, `last_name`,
 `user_id`, and no username. `extract_message_data` writes the card into `content` as it is (and
 the text, `[Contact: <first> <last> (<phone>)]`, unchanged); `message_info` then calls
 `add_contact_usernames`, which for a contact with a nonzero `user_id` asks `getUser` (through the
-`UserUsernames` seam, stubbed in the tests) and sets `usernames` to `usernames.active_usernames`,
-in TDLib's order (the first is the primary one); disabled and editable usernames are not read. No
+`UserUsernames` seam, stubbed in the tests; `TdLibClient::get_user`, bounded at 10 s) and sets
+`usernames` to the user's profile's (`UserProfile::from_user`): `usernames.active_usernames`, in
+TDLib's order (the first is the primary one); disabled and editable usernames are not read. No
 other content and no card with `user_id` 0 makes the call. A `getUser` that fails leaves the card
 without usernames and the message listed as before, with a warning on stderr naming the chat id,
 the message id and TDLib's error, never the card's name or number. Being read at read time, a

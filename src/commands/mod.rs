@@ -16,4 +16,5 @@ pub mod send;
 pub mod serve;
 pub mod sync;
 pub mod unread;
+pub mod user;
 pub mod whoami;

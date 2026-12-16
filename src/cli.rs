@@ -73,12 +73,15 @@ pub enum Command {
     /// Show your Telegram user info (ID, name, username, phone)
     Whoami,
 
+    /// Look up one Telegram user by id: name, usernames and, where Telegram shares it, phone number
+    User(UserArgs),
+
     /// Run a long-lived TDLib server on a Unix socket so other `tg` commands skip cold start
     Serve,
 
     #[command(
         about = "Print message events from a running `tg serve` as NDJSON, one line each",
-        long_about = "Subscribe to the running `tg serve` and print every event frame it sends to stdout, one JSON object per line, flushed:\n\n  new_message        {\"chat_id\": i64, \"message_id\": i64}\n  message_edited     {\"chat_id\": i64, \"message_id\": i64}\n  messages_deleted   {\"chat_id\": i64, \"message_ids\": [i64]}\n  chat_last_message  {\"chat_id\": i64, \"message_id\": i64 | null}\n  message_reactions  {\"chat_id\": i64, \"message_id\": i64}\n  lagged             {\"skipped\": u64}\n  heartbeat          {}   (every 30s)\n\nEach line is {\"event\": <name>, \"data\": {...}}. An event names a chat and a message and carries no content: fetch the message with `tg sync`, or with `tg message` when it lies below your cursor, as the message of a `message_reactions` event usually does. After `lagged`, events were lost; re-sync.\n\n`tg stream` never starts its own TDLib client: without a reachable `tg serve` it exits non-zero at once. It also exits non-zero when `tg serve` closes the stream. It exits 0 when its consumer goes away: once stdout is closed (noticed at the next line, at the latest the heartbeat), or once stdin reaches EOF. Keep stdin open for as long as you want events: under `podman exec -i`, stdin's EOF is the only sign that the caller has gone."
+        long_about = "Subscribe to the running `tg serve` and print every event frame it sends to stdout, one JSON object per line, flushed:\n\n  new_message        {\"chat_id\": i64, \"message_id\": i64}\n  message_edited     {\"chat_id\": i64, \"message_id\": i64}\n  messages_deleted   {\"chat_id\": i64, \"message_ids\": [i64]}\n  chat_last_message  {\"chat_id\": i64, \"message_id\": i64 | null}\n  message_reactions  {\"chat_id\": i64, \"message_id\": i64}\n  user_profile       {\"id\": i64, \"first_name\": str, \"last_name\": str, \"usernames\": [str], \"phone_number\"?: str}\n  lagged             {\"skipped\": u64}\n  heartbeat          {}   (every 30s)\n\nEach line is {\"event\": <name>, \"data\": {...}}. A message's event names a chat and a message and carries no content: fetch the message with `tg sync`, or with `tg message` when it lies below your cursor, as the message of a `message_reactions` event usually does. `user_profile` carries a user's profile itself, on every TDLib `updateUser`, in the shape `tg user <id> --json` prints; `phone_number` is absent where Telegram does not share it. After `lagged`, events were lost; re-sync, and read the users you hold again with `tg user`.\n\n`tg stream` never starts its own TDLib client: without a reachable `tg serve` it exits non-zero at once. It also exits non-zero when `tg serve` closes the stream. It exits 0 when its consumer goes away: once stdout is closed (noticed at the next line, at the latest the heartbeat), or once stdin reaches EOF. Keep stdin open for as long as you want events: under `podman exec -i`, stdin's EOF is the only sign that the caller has gone."
     )]
     Stream,
 }
@@ -186,6 +189,13 @@ pub struct MessagesArgs {
     /// Return messages in chronological order (oldest first), fetching full history
     #[arg(long)]
     pub oldest_first: bool,
+}
+
+#[derive(Parser, Debug)]
+pub struct UserArgs {
+    /// The user's id, as a message's `sender_id` or a one-to-one chat's id gives it
+    #[arg(value_name = "ID")]
+    pub user_id: i64,
 }
 
 #[derive(Parser, Debug)]
@@ -627,6 +637,7 @@ mod tests {
             "messages_deleted",
             "chat_last_message",
             "message_reactions",
+            "user_profile",
             "lagged",
             "heartbeat",
         ] {
@@ -1132,6 +1143,30 @@ mod tests {
     #[test]
     fn stream_takes_no_arguments() {
         assert!(Cli::try_parse_from(["tg", "stream", "--limit", "5"]).is_err());
+    }
+
+    #[test]
+    fn parse_stream_json() {
+        // `--json` is global: the frames are JSON either way.
+        let cli = Cli::parse_from(["tg", "stream", "--json"]);
+        assert!(matches!(cli.command, Command::Stream));
+        assert!(cli.json);
+    }
+
+    #[test]
+    fn parse_user() {
+        let cli = Cli::parse_from(["tg", "user", "555000111", "--json"]);
+        assert!(cli.json);
+        match cli.command {
+            Command::User(args) => assert_eq!(args.user_id, 555_000_111),
+            other => panic!("Expected User command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn user_needs_a_numeric_id() {
+        assert!(Cli::try_parse_from(["tg", "user"]).is_err());
+        assert!(Cli::try_parse_from(["tg", "user", "@olga_marsh"]).is_err());
     }
 
     #[test]
