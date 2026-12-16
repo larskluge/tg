@@ -67,11 +67,12 @@ chat.**
   reads `getChat`; when `last_message` is null (also the moment after a chat is loaded from the
   database) it reads the history from its end (8 s at most), which makes TDLib load it, and reads
   the chat again; and it asks for the delete only while the chat shows a last message no later
-  than `through`. A chat still without one is answered `deleted` with no call when it looks
-  deleted (`ChatPresence::looks_deleted`, read after a history read from the end, as `sync`'s
-  check reads it), and is an error otherwise. A message Telegram holds that TDLib has not
-  received yet stays, and keeps the chat. One TDLib receives between the last read and the call,
-  a local round trip under the client lock, is deleted with the rest: there is no
+  than `through`. A chat still without one is answered `deleted` with no call when the history
+  read found no message either (deleted already, or listed but emptied by its sender, as a
+  send-then-delete scam opener leaves it: nothing is left to delete, and a message that comes
+  later makes a new chat), and is an error when the read found one. A message Telegram holds that
+  TDLib has not received yet stays, and keeps the chat. One TDLib receives between the last read
+  and the call, a local round trip under the client lock, is deleted with the rest: there is no
   `deleteChatHistory` up to a message id. (`deleteChatMessagesByDate` takes a date range, but
   leaves the chat in its lists and spares the last 30 seconds' messages.)
 - **`revoke: false` is never upgraded.** TDLib turns `revoke: true` into false when the chat
@@ -90,9 +91,9 @@ chat.**
   message deleted) when a full pull's `chat_deleted` still holds `deletion_confirm_after` (5
   minutes) later: 5 to 10 minutes after the delete, with its 5-minute pull.
 - **A repeat answers `deleted` without a call.** The chat is still known (`getChat` answers),
-  in no list, with no last message and no history: deleted, by the request whose answer was lost
-  or in a Telegram app. (`delete_dialog_history` would also answer ok, finding the history
-  cleared already, "nothing to do", but only while `last_new_message_id` is known.)
+  with no last message and no history: deleted, by the request whose answer was lost or in a
+  Telegram app, or emptied by its sender. (`delete_dialog_history` would also answer ok, finding
+  the history cleared already, "nothing to do", but only while `last_new_message_id` is known.)
 - **Telegram's answer is awaited for 20 s** (`DELETE_CHAT_TIMEOUT_SECS`), because `tg serve`
   holds its client lock meanwhile. TDLib clears the chat on its side before it asks Telegram and,
   with the message database on (as `tg` runs it), logs the request to the binlog and erases it

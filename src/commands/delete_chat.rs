@@ -40,9 +40,9 @@ impl From<DeleteChatArgs> for DeleteChatRequest {
 ///
 /// Refused, with nothing changed: `not_found` for a chat TDLib does not know,
 /// `not_private` for any other kind of chat, `newer_messages` when the chat's
-/// last message is later than `through`. A chat that is deleted already
-/// answers `deleted` without asking Telegram anything, so a caller may repeat
-/// a request whose answer it lost.
+/// last message is later than `through`. A chat that holds no message, deleted
+/// already or emptied by its sender, answers `deleted` without asking Telegram
+/// anything, so a caller may repeat a request whose answer it lost.
 pub async fn handle<C: TelegramClient>(
     client: &C,
     req: DeleteChatRequest,
@@ -99,9 +99,13 @@ async fn handle_at<C: TelegramClient>(
         ));
     }
     if chat.last_message_date.is_none() {
-        // Deleted already, in a Telegram app or by an earlier request whose
-        // answer was lost: nothing is left to ask Telegram for.
-        if chat.looks_deleted() && in_history.is_none() {
+        // Still none after the history read. When that read found no message
+        // either, the chat holds none: it was deleted already, in a Telegram
+        // app or by an earlier request whose answer was lost, or its sender
+        // deleted the only message it had. Nothing is left to delete, so
+        // Telegram is asked nothing; a message that comes later makes a new
+        // chat.
+        if in_history.is_none() {
             return Ok(ChatActResult::deleted(chat_id));
         }
         return Err(TgError::Other(format!(
@@ -343,16 +347,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_listed_chat_whose_last_message_stays_unknown_is_not_deleted() {
-        // The one way left to ask Telegram for a delete with no bound: TDLib
-        // lists the chat, reads no message from its end, and still shows none.
+    async fn a_listed_chat_with_no_message_answers_deleted_and_asks_telegram_nothing() {
+        // Its sender deleted the only message: TDLib lists the chat, reads no
+        // message from its end, and still shows none. Nothing is left to
+        // delete, and a delete with no bound is never asked for.
         let client = MockClient {
             messages: vec![],
             ..client_with(PEER, private(None))
         };
-        let err = handle_at(&client, request(NOW), NOW).await.unwrap_err();
-        assert_eq!(err.code(), None);
-        assert!(err.to_string().contains("no bound"), "{err}");
+        let result = handle_at(&client, request(NOW), NOW).await.unwrap();
+        assert_eq!(result, ChatActResult::deleted(PEER));
         assert!(deleted(&client).is_empty());
     }
 

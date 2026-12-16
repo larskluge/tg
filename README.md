@@ -568,11 +568,11 @@ later than `through`, the date of the newest message the caller saw there:
 
 | answer | `ok` | |
 |---|---|---|
-| `result.code`: `deleted` | `true` | the chat is deleted. Also the answer, without asking Telegram anything, for a chat that is deleted already (in no chat list, no messages), so a request whose answer was lost may be repeated |
+| `result.code`: `deleted` | `true` | the chat is deleted. Also the answer, without asking Telegram anything, for a chat that holds no message (its history read from the end is empty): one deleted already, so a request whose answer was lost may be repeated, or one whose sender deleted the only message it had |
 | `code`: `newer_messages` | `false` | its last message is later than `through`; nothing was deleted |
 | `code`: `not_found` | `false` | TDLib does not know the chat (`getChat`: 400 "Chat not found"); nothing was deleted |
 | `code`: `not_private` | `false` | a basic group, a supergroup, a channel or a secret chat; nothing was deleted |
-| no `code` | `false` | anything else, in its own words. Telegram refused the delete (`delete_chat: Telegram did not delete chat …: <Telegram's reason>`). Telegram did not confirm it within 20 s (`… has not confirmed it …`): TDLib has deleted the chat on its side and keeps asking Telegram, and a repeat answers `deleted`. TDLib still knows no last message of the chat after reading its history (the delete would have no bound), or that read did not finish within 8 s: nothing was deleted. The chat could not be read. `through` lies more than 5 minutes ahead of the clock (a date in milliseconds, say): nothing was asked |
+| no `code` | `false` | anything else, in its own words. Telegram refused the delete (`delete_chat: Telegram did not delete chat …: <Telegram's reason>`). Telegram did not confirm it within 20 s (`… has not confirmed it …`): TDLib has deleted the chat on its side and keeps asking Telegram, and a repeat answers `deleted`. TDLib still knows no last message of the chat after its history read found one (the delete would have no bound), or that read did not finish within 8 s: nothing was deleted. The chat could not be read. `through` lies more than 5 minutes ahead of the clock (a date in milliseconds, say): nothing was asked |
 
 - **Closed like `send`.** An unknown key is refused (`invalid args: unknown field …`), and nothing
   is deleted; `revoke` in particular is no arg: this never deletes the other person's copy.
@@ -581,10 +581,11 @@ later than `through`, the date of the newest message the caller saw there:
   bound at all while it knows none. So `delete_chat` reads `getChat`; when it shows no last
   message (as it does for a moment after loading a chat from its database), it reads the
   history from its end, which makes TDLib load it, and reads the chat again; and it asks for
-  the delete only while TDLib shows a last message, no later than `through`. A message Telegram
-  holds that TDLib has not received yet stays, and so does the chat with it. A message TDLib
-  receives in the moment between the last read and the delete, one local round trip, is deleted
-  with the rest.
+  the delete only while TDLib shows a last message, no later than `through`. A chat whose
+  history read finds no message either has nothing to delete and is answered `deleted` with no
+  delete asked for. A message Telegram holds that TDLib has not received yet stays, and so does
+  the chat with it. A message TDLib receives in the moment between the last read and the delete,
+  one local round trip, is deleted with the rest.
 - **`through` is in whole seconds**, as Telegram dates messages: a message of the same second
   as the newest one the caller saw is not later, and is deleted with it.
 - **Any one-to-one chat is taken**, a bot's, Telegram's service notifications and the account's
