@@ -6,7 +6,7 @@ the tests that talk to a real TDLib.
 **Testing against real TDLib:** static requests (`parseTextEntities`, `getMarkdownText`,
 `setLogVerbosityLevel`) answer on a client that has never called `setTdlibParameters`, so a
 test needs `tdlib_rs::create_client()` and a receive thread and nothing else — no credentials,
-no database files, no network. tdlib-rs 1.3.0 exposes no synchronous `td_execute`, so the
+no database files, no network. tdlib-rs 1.4.0 exposes no synchronous `td_execute`, so the
 receive loop is mandatory even for a static request. Three rules, all learned by hitting
 them, and all three abort the process rather than failing a test:
 

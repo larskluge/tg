@@ -47,7 +47,7 @@ are a contract with Mycelium's Telegram consumer (its spec:
 Telegram account's usernames, phone number and own name, fresh by events rather than by asking
 again on a clock. One shape, `user_profile::UserProfile`, for the event and the lookup, written by
 `UserProfile::from_user` alone; its keys are in the README → *One user*. Read from `td_api.tl` (as
-tdlib-rs 1.3.0 pins it) and TDLib's source at `11e254af` (1.8.61, `td/telegram/UserManager.cpp`),
+tdlib-rs 1.4.0 pins it) and TDLib's source at `11e254af` (1.8.61, `td/telegram/UserManager.cpp`),
 not measured: what follows needs no account to show.
 
 - **The one frame that is a record.** The other frames ring a doorbell; this one carries the

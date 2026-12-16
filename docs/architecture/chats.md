@@ -7,7 +7,7 @@ What a chat row says, how every chat is listed, and how a one-to-one chat is del
 TDLib has no chat type of its own for a channel. `chat.type` is `chatTypeSupergroup
 { supergroup_id, is_channel }` for a channel and for every other supergroup, and the flag is the
 whole difference ("True, if the supergroup is a channel"); a forum and a broadcast group are
-flags on the `supergroup` object, not on the chat type. Read from the `td_api.tl` tdlib-rs 1.3.0
+flags on the `supergroup` object, not on the chat type. Read from the `td_api.tl` tdlib-rs 1.4.0
 pins, not measured: no test and no agent lists a real account's chats.
 
 - **`chat_type_kind` is the one place the flag is read.** It yields `ChatTypeKind::Channel`, and

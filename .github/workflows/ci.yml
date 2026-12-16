@@ -12,23 +12,25 @@ env:
 
 jobs:
   build-and-test:
-    # Not ubuntu-latest: on 26.04 `libc++1` no longer pulls in LLVM's
-    # libunwind, and TDLib's prebuilt libtdjson needs `libunwind.so.1`, so the
-    # test binary cannot load (24.04's libc++1 brings libunwind-18). The image
-    # is built from its own Containerfile and does not depend on the runner.
-    runs-on: ubuntu-24.04
+    # A release named, not ubuntu-latest: the package that holds LLVM's
+    # libunwind changes name between releases. TDLib's prebuilt libtdjson needs
+    # `libunwind.so.1`, which 26.04's `libc++1` no longer pulls in (24.04's
+    # brought libunwind-18), so `llvm-libunwind1`, of the same LLVM as
+    # `libc++1`, is installed beside it. The image is built from its own
+    # Containerfile and does not depend on the runner.
+    runs-on: ubuntu-26.04
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y libc++1 libc++-dev
+        run: sudo apt-get update && sudo apt-get install -y libc++1 libc++-dev llvm-libunwind1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache cargo registry and build
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -52,7 +54,7 @@ jobs:
       packages: write
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4

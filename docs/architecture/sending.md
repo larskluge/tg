@@ -129,7 +129,7 @@ makes a caller's retry of a single remaining element work with no special case a
 
 **Sending a voice note (`files[].kind: "voice"`, since 0.18.0):** for Tavola's voice recording
 (tavola-qdwo), through Postmaster's send; ticket tg-a2e. The contract is in `README.md` → *A voice
-note*. What the code relies on, read from `td_api.tl` (tdlib-rs 1.3.0) and Telegram's clients, not
+note*. What the code relies on, read from `td_api.tl` (tdlib-rs 1.4.0) and Telegram's clients, not
 measured: **no test and no agent sends a real voice note.**
 
 - **`inputMessageVoiceNote.waveform` is `bytes`, which tdlib-rs types as `String`**: TDLib's JSON

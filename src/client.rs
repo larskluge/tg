@@ -8687,7 +8687,7 @@ mod tests {
 /// `parseTextEntities` is a TDLib **static** request: it answers on a client
 /// that has never called `setTdlibParameters`, so these tests need no
 /// credentials, open no database, touch no files and make no network call.
-/// tdlib-rs 1.3.0 exposes no synchronous `td_execute` binding, so the response
+/// tdlib-rs 1.4.0 exposes no synchronous `td_execute` binding, so the response
 /// still comes back through the global receive queue and a receive loop has to
 /// be running — hence the harness below.
 ///

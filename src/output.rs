@@ -180,7 +180,7 @@ fn truncate_with_ellipsis(text: &str, max_width: usize) -> String {
 
 fn chats_table_overhead() -> usize {
     let mut table = Table::new();
-    table.load_preset(comfy_table::presets::NOTHING);
+    table.load_style(comfy_table::presets::NOTHING);
     table.set_content_arrangement(ContentArrangement::Dynamic);
     table.set_header(vec![
         Cell::new("H"),
@@ -232,7 +232,7 @@ pub fn print_chats_table(chats: &[ChatInfo]) {
     let last_header = truncate_with_ellipsis("Last message", max_last_width);
 
     let mut table = Table::new();
-    table.load_preset(comfy_table::presets::NOTHING);
+    table.load_style(comfy_table::presets::NOTHING);
     table.set_content_arrangement(ContentArrangement::Disabled);
     table.set_header(vec![
         Cell::new("Name")
@@ -303,7 +303,7 @@ pub fn print_contacts_table(contacts: &[ContactInfo]) {
     }
 
     let mut table = Table::new();
-    table.load_preset(comfy_table::presets::NOTHING);
+    table.load_style(comfy_table::presets::NOTHING);
     table.set_content_arrangement(ContentArrangement::Disabled);
     table.set_header(vec![
         Cell::new("Name")
@@ -348,7 +348,7 @@ pub fn print_contacts_table(contacts: &[ContactInfo]) {
 
 fn messages_table_string(messages: &[MessageInfo]) -> String {
     let mut table = Table::new();
-    table.load_preset(comfy_table::presets::NOTHING);
+    table.load_style(comfy_table::presets::NOTHING);
     table.set_content_arrangement(ContentArrangement::Disabled);
     table.set_header(vec![
         Cell::new("Message ID")

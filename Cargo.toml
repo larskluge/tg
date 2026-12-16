@@ -1,6 +1,6 @@
 [package]
 name = "tg"
-version = "0.24.0"
+version = "0.24.1"
 edition = "2024"
 description = "A modern CLI tool for interacting with Telegram"
 license = "MIT"
@@ -14,15 +14,15 @@ serde_json = "1"
 colored = "3"
 thiserror = "2"
 async-trait = "0.1"
-dirs = "6"
-comfy-table = "7"
-terminal_size = "0.3"
+dirs = "7"
+comfy-table = "8"
+terminal_size = "0.4"
 unicode-width = "0.2"
 chrono = "0.4"
-reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
+reqwest = { version = "0.13", features = ["json", "rustls"] }
 libc = "0.2"
 # A voice note's waveform: TDLib's JSON carries `bytes` as base64.
-base64 = "0.22"
+base64 = "0.23"
 
 [dev-dependencies]
 tempfile = "3"

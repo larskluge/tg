@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.29
 
 # --- builder ---------------------------------------------------------------
 FROM docker.io/library/rust:1-bookworm AS builder

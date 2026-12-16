@@ -1,7 +1,7 @@
 # osv-scanner's dismissals for Cargo.lock (the nightly dep-scan reads them).
 #
-# zip 8.6.0: the fixes are in zip 9, a major bump tdlib-rs cannot take. tdlib-rs 1.4.0 (the newest)
-# and the 1.3.0 tg builds on both need zip ^8. Nor do these apply: zip runs only in tdlib-rs's
+# zip 8.6.0: the fixes are in zip 9, a major bump tdlib-rs cannot take: tdlib-rs 1.4.0, the newest
+# and the one tg builds on, needs zip ^8. Nor do these apply: zip runs only in tdlib-rs's
 # build script (`download-tdlib`), which reads one archive, tdlib-rs's own prebuilt TDLib, fetched
 # over HTTPS from its GitHub release, and writes each entry itself rather than through
 # `ZipArchive::extract`. tg never opens a zip: the binary links no zip code.

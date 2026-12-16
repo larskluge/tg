@@ -7,7 +7,7 @@ change keeps are in [AGENTS.md](../../AGENTS.md); this file is how it works as b
 `message_reactions`, `message` re-reads one message, `react` adds or takes back. The shapes are
 a contract with Mycelium (its `message_reactions` projector) and Postmaster (`send_reaction`),
 documented in `README.md` → *Reactions*, *`react`*, *One message*. All of the following was read
-from TDLib's source at the commit tdlib-rs 1.3.0 pins (`11e254af`, 1.8.61) and from Telegram's API
+from TDLib's source at the commit tdlib-rs 1.4.0 pins (`11e254af`, 1.8.61) and from Telegram's API
 docs, not measured: **no test and no agent ever sends a reaction to a real chat.**
 
 - **Measured read-only on 2026-10-06** (a local session, listing only, counts only): 2,669
