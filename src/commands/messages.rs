@@ -181,6 +181,7 @@ mod tests {
             download_files: vec![],
             content: None,
             reply_to_message_id: None,
+            media_album_id: None,
             reactions: vec![],
         }
     }

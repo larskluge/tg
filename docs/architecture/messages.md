@@ -56,6 +56,27 @@ re-read of an old message gives today's usernames: that is how Mycelium's backfi
 (mycelium-cc4r) reads them for messages it stored before. `download_message_media` reads the card
 through `extract_message_data` alone, so `tg download`'s report has none.
 
+**A poll's options, and its new votes (since 0.25.0):** `extract_message_data` writes each
+`pollOption`'s `text.text` and `voter_count` into `content.options`, in TDLib's order. `td_api.tl`
+(tdlib-rs 1.4.0): an option's `voter_count` is "available only for closed or voted polls", so for
+this account it is `0` until it voted or the poll closed, while `total_voter_count` always counts.
+Votes cast after the message reach a reader as `message_edited`, read from TDLib's source at
+`11e254af` (1.8.61; `td/telegram/…`), not measured: while a poll's message is in TDLib's memory
+(`PollManager::register_poll`, `PollManager.cpp:685`), TDLib asks Telegram for its results at once
+(`:700`, unless a fetch is already due) and then every 30 minutes, times 0.7 to 1.0, since `tg
+serve` never sets the `online` option (`get_polling_timeout`, `:1362`; 60 s when online), and
+Telegram's own poll updates arrive as well. Results that changed call `notify_on_poll_update`
+(`:338`), which sends `updateMessageContent` for every message showing the poll
+(`MessagesManager::on_external_update_message_content`, `MessagesManager.cpp:5042` →
+`send_update_message_content_impl`, `:26115`), and `StreamEvent::from_update` rings that as
+`message_edited`: the poll moves no `edit_date`, so a reader compares the votes it holds. A poll
+that is not in memory is not asked about: its votes are the ones Telegram gives when it is read.
+
+**A message's album (since 0.25.0):** `message_info` writes TDLib's `message.media_album_id` as
+`media_album_id` when it is nonzero (`album_of`): every part of one album carries the same id
+(`td_api.tl`: only audios, documents, photos and videos are grouped). A message in no album
+leaves the key out.
+
 **TDLib `message.reply_to` names a chat, not just a message (since 0.8.0):**
 `messageReplyToMessage { chat_id, message_id, … }` — `chat_id` is the chat of the *replied*
 message. For an ordinary reply it equals the message's own `chat_id` (measured against 1.8.61:

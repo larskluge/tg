@@ -631,7 +631,7 @@ reply, every line is an event frame, `{"event": <name>, "data": {...}}`:
 | event | data | when |
 |---|---|---|
 | `new_message` | `{"chat_id": i64, "message_id": i64}` | TDLib `updateNewMessage` |
-| `message_edited` | `{"chat_id": i64, "message_id": i64}` | `updateMessageContent` or `updateMessageEdited` — one edit usually sends both |
+| `message_edited` | `{"chat_id": i64, "message_id": i64}` | `updateMessageContent` or `updateMessageEdited` — one edit usually sends both; a poll's new votes send the first (see [A poll](#a-poll-a-venue-a-location-and-an-album-since-0250)) |
 | `messages_deleted` | `{"chat_id": i64, "message_ids": [i64]}` | `updateDeleteMessages`, only when permanent and not merely a cache eviction |
 | `chat_last_message` | `{"chat_id": i64, "message_id": i64 \| null}` | `updateChatLastMessage`; `null` when TDLib no longer knows the last message, and while it does not, new messages can arrive without `new_message` |
 | `message_reactions` | `{"chat_id": i64, "message_id": i64}` | `updateMessageInteractionInfo` (since 0.12.0): the message's reactions may have changed |
@@ -951,6 +951,38 @@ A contact card shared in a chat, by Lars or to him, is `content_type: "contact"`
 - Every listing carries them: `tg messages --json`, `tg message --json`, `tg sync` and the
   server's `messages`/`message`/`sync`. `tg download`'s report gives the card without them.
 - `text` stays `[Contact: <first> <last> (<phone>)]`; the usernames are never in it.
+
+### A poll, a venue, a location and an album (since 0.25.0)
+
+`content` holds what a poll, a venue and a location say beyond their `text`:
+
+```json
+{"content_type": "poll", "text": "[Poll: Where do we eat on Friday?]",
+ "content": {"kind": "poll", "question": "Where do we eat on Friday?", "option_count": 3,
+             "options": [{"text": "Trattoria Sole", "voter_count": 5},
+                         {"text": "Sushi Bar", "voter_count": 0},
+                         {"text": "Pizzeria Nord", "voter_count": 3}],
+             "total_voter_count": 8, "is_anonymous": false, "is_closed": true, "poll_type": "regular"}}
+{"content_type": "venue", "text": "Venue: Trattoria Sole, Via Roma 12, Milano",
+ "content": {"kind": "venue", "title": "Trattoria Sole", "address": "Via Roma 12, Milano",
+             "latitude": 45.4642, "longitude": 9.19, "provider": "foursquare"}}
+{"content_type": "location", "text": "[Location: 45.46420, 9.19000]",
+ "content": {"kind": "location", "latitude": 45.4642, "longitude": 9.19, "horizontal_accuracy": 0.0,
+             "live_period": 900, "expires_in": 600, "heading": 0, "proximity_alert_radius": 0}}
+```
+
+- **A poll's `options` (since 0.25.0)**: each answer and its voters, in Telegram's order.
+  Telegram counts an option's voters for this account only once it voted or the poll closed:
+  until then every `voter_count` is `0`, while `total_voter_count` counts. `poll_type` is
+  `regular` or `quiz`. A `tg` older than 0.25.0 writes no `options`.
+- **New votes ring `message_edited`** on a subscription while TDLib holds the poll's message:
+  read it again with [`message`](#one-message-message-since-0120). A vote moves no `edit_date`.
+- **A location is live** when `live_period` is above `0` (seconds; `2147483647` is "until
+  stopped"); a static one has `0`. A venue has its `latitude` and `longitude` always.
+- **`media_album_id` (since 0.25.0)**, on every message from `tg messages --json`, `tg message
+  --json`, `tg sync` and the server's `messages`/`message`/`sync`: the album the message is a part
+  of, the same id on each of its parts (photos, videos, audios or documents sent together).
+  Absent for a message in no album.
 
 ### Reply targets (since 0.8.0)
 

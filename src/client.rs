@@ -14,7 +14,7 @@ use crate::media::{MediaFile, Presentation};
 use crate::output::{
     ChatInfo, ContactInfo, DeliveredElement, DownloadReport, DownloadStatus, DownloadedFileResult,
     FailedElement, MediaElements, MessageContentDetails, MessageFileRef, MessageInfo,
-    MessageReactionInfo, PartialSendResult, ReactionSender, SendResult, TextMark,
+    MessageReactionInfo, PartialSendResult, PollOptionInfo, ReactionSender, SendResult, TextMark,
 };
 use crate::parse_mode::ParseMode;
 use crate::reaction_changes::{Answer, Answered, ReactionChange, ReactionChanges};
@@ -928,6 +928,7 @@ impl TdLibClient {
             download_files: extracted.download_files,
             content: extracted.content,
             reply_to_message_id: reply_in_chat(msg.chat_id, msg.reply_to.as_ref()),
+            media_album_id: album_of(msg.media_album_id),
             reactions: listed,
         }
     }
@@ -1849,6 +1850,12 @@ fn confirmed_reply(message: &tdlib_rs::types::Message, asked: Option<i64>) -> Op
     confirmed_reply_to(message.chat_id, message.reply_to.as_ref(), asked)
 }
 
+/// The album a message is a part of: TDLib's `media_album_id`, the same on
+/// every part, `0` for a message in none.
+fn album_of(media_album_id: i64) -> Option<i64> {
+    (media_album_id != 0).then_some(media_album_id)
+}
+
 /// The id of the message a message in `chat_id` replies to, when that message is
 /// in the same chat. A cross-chat reply (TDLib's `chat_id` names another chat),
 /// one into an unknown chat (both ids 0) and a story reply have no target here:
@@ -2612,6 +2619,15 @@ fn extract_message_data(content: &tdlib_rs::enums::MessageContent) -> ExtractedM
                 content: Some(MessageContentDetails::Poll {
                     question: p.poll.question.text.clone(),
                     option_count: p.poll.options.len(),
+                    options: p
+                        .poll
+                        .options
+                        .iter()
+                        .map(|option| PollOptionInfo {
+                            text: option.text.text.clone(),
+                            voter_count: option.voter_count,
+                        })
+                        .collect(),
                     total_voter_count: p.poll.total_voter_count,
                     is_anonymous: p.poll.is_anonymous,
                     is_closed: p.poll.is_closed,
@@ -5174,6 +5190,7 @@ pub mod mock {
                         download_files: vec![],
                         content: None,
                         reply_to_message_id: None,
+                        media_album_id: None,
                         reactions: vec![],
                     },
                     MessageInfo {
@@ -5193,6 +5210,7 @@ pub mod mock {
                         download_files: vec![],
                         content: None,
                         reply_to_message_id: None,
+                        media_album_id: None,
                         reactions: vec![],
                     },
                 ],
@@ -6513,6 +6531,79 @@ mod tests {
         assert!(poll_extracted.text.ends_with(']'));
     }
 
+    /// A poll of `options` (text, voters) as TDLib holds it.
+    fn poll_of(
+        options: &[(&str, i32)],
+        total: i32,
+        is_closed: bool,
+    ) -> tdlib_rs::enums::MessageContent {
+        tdlib_rs::enums::MessageContent::MessagePoll(tdlib_rs::types::MessagePoll {
+            poll: tdlib_rs::types::Poll {
+                id: 7,
+                question: formatted("Where do we eat on Friday?"),
+                options: options
+                    .iter()
+                    .map(|(text, voters)| tdlib_rs::types::PollOption {
+                        text: formatted(text),
+                        voter_count: *voters,
+                        vote_percentage: 0,
+                        is_chosen: false,
+                        is_being_chosen: false,
+                    })
+                    .collect(),
+                total_voter_count: total,
+                recent_voter_ids: vec![],
+                is_anonymous: false,
+                r#type: tdlib_rs::enums::PollType::Quiz(tdlib_rs::types::PollTypeQuiz {
+                    correct_option_id: 0,
+                    explanation: formatted(""),
+                }),
+                open_period: 0,
+                close_date: 0,
+                is_closed,
+            },
+        })
+    }
+
+    #[test]
+    fn a_poll_lists_each_option_with_its_voters_in_telegrams_order() {
+        let extracted = extract_message_data(&poll_of(
+            &[
+                ("Trattoria Sole", 5),
+                ("Sushi Bar", 0),
+                ("Pizzeria Nord", 3),
+            ],
+            8,
+            true,
+        ));
+
+        let json = serde_json::to_value(&extracted.content).unwrap();
+        assert_eq!(json["kind"], "poll");
+        assert_eq!(
+            json["options"],
+            serde_json::json!([
+                {"text": "Trattoria Sole", "voter_count": 5},
+                {"text": "Sushi Bar", "voter_count": 0},
+                {"text": "Pizzeria Nord", "voter_count": 3},
+            ])
+        );
+        assert_eq!(json["option_count"], 3);
+        assert_eq!(json["total_voter_count"], 8);
+        assert_eq!(json["is_closed"], true);
+        assert_eq!(json["poll_type"], "quiz");
+        // The text is the question alone, as before: the options stay out of it.
+        assert_eq!(extracted.text, "[Poll: Where do we eat on Friday?]");
+    }
+
+    #[test]
+    fn a_message_in_an_album_names_it_and_one_in_none_names_nothing() {
+        assert_eq!(
+            album_of(13_782_915_562_416_839),
+            Some(13_782_915_562_416_839)
+        );
+        assert_eq!(album_of(0), None);
+    }
+
     /// `getUser` as a shared contact's usernames see it: the users it knows,
     /// every call counted. A user it does not know fails as TDLib does.
     struct StubUsers {
@@ -7188,6 +7279,7 @@ mod tests {
             download_files: vec![],
             content: None,
             reply_to_message_id: None,
+            media_album_id: None,
             reactions: vec![],
         }
     }

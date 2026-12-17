@@ -15,7 +15,7 @@ moves to another TDLib.
 - [chats.md](chats.md): a channel is a supergroup with `is_channel`; listing every chat
   (`--all`); deleting a private chat (`delete_chat`).
 - [messages.md](messages.md): a message's `text` and its caption, its `marks`, a shared
-  contact's usernames, and `reply_to`.
+  contact's usernames, a poll's options and new votes, a message's album, and `reply_to`.
 - [sending.md](sending.md): TDLib's HTML and MarkdownV2 parse modes, an explicit `null`,
   attachments, a partial album, one file, and a voice note.
 - [serve.md](serve.md): subscriptions (`subscribe`, `tg stream`), users' profiles

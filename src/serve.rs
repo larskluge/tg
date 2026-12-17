@@ -1222,6 +1222,48 @@ mod tests {
         );
     }
 
+    /// TDLib sends `updateMessageContent` when a poll's results change
+    /// (`PollManager::notify_on_poll_update`): new votes ring like an edit, and
+    /// the consumer reads the message again for them.
+    #[test]
+    fn new_votes_on_a_poll_ring_message_edited() {
+        let u = update(json!({
+            "@type": "updateMessageContent",
+            "chat_id": CHAT,
+            "message_id": 43_i64 << 20,
+            "new_content": {
+                "@type": "messagePoll",
+                "poll": {
+                    "@type": "poll",
+                    "id": "7",
+                    "question": {"@type": "formattedText", "text": "Lunch?", "entities": []},
+                    "options": [
+                        {"@type": "pollOption", "voter_count": 3, "vote_percentage": 75,
+                         "is_chosen": false, "is_being_chosen": false,
+                         "text": {"@type": "formattedText", "text": "Pasta", "entities": []}},
+                        {"@type": "pollOption", "voter_count": 1, "vote_percentage": 25,
+                         "is_chosen": false, "is_being_chosen": false,
+                         "text": {"@type": "formattedText", "text": "Salad", "entities": []}}
+                    ],
+                    "total_voter_count": 4,
+                    "recent_voter_ids": [],
+                    "is_anonymous": true,
+                    "type": {"@type": "pollTypeRegular", "allow_multiple_answers": false},
+                    "open_period": 0,
+                    "close_date": 0,
+                    "is_closed": false
+                }
+            },
+        }));
+        assert_eq!(
+            StreamEvent::from_update(&u),
+            Some(StreamEvent::MessageEdited {
+                chat_id: CHAT,
+                message_id: 43 << 20,
+            })
+        );
+    }
+
     #[test]
     fn a_content_change_rings_message_edited() {
         let u = update(json!({

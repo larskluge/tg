@@ -402,6 +402,15 @@ pub fn print_messages_table(messages: &[MessageInfo]) {
     println!("{}", messages_table_string(messages));
 }
 
+/// One answer of a poll.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PollOptionInfo {
+    pub text: String,
+    /// Telegram counts an option's voters for an account only once it voted
+    /// or the poll is closed: until then `0`, while `total_voter_count` counts.
+    pub voter_count: i32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MessageContentDetails {
@@ -500,6 +509,9 @@ pub enum MessageContentDetails {
     Poll {
         question: String,
         option_count: usize,
+        /// Each answer with its voters, in Telegram's order (since 0.25.0).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<PollOptionInfo>,
         total_voter_count: i32,
         is_anonymous: bool,
         is_closed: bool,
@@ -831,6 +843,10 @@ pub struct MessageInfo {
     /// chat would thread the reply onto an unrelated message (`reply_in_chat`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to_message_id: Option<i64>,
+    /// The album this message is a part of, the same id on every part (since
+    /// 0.25.0). Absent for a message in none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_album_id: Option<i64>,
     /// The message's reactions as TDLib holds them, one entry per emoji. Absent
     /// when there are none. Paid reactions are left out, and so is a custom
     /// emoji TDLib cannot name a standard emoji for.
@@ -1378,6 +1394,7 @@ mod tests {
             download_files: vec![],
             content: None,
             reply_to_message_id: None,
+            media_album_id: None,
             reactions: vec![],
         };
         let text = msg.to_plain_text();
@@ -1406,6 +1423,7 @@ mod tests {
             download_files: vec![],
             content: None,
             reply_to_message_id: None,
+            media_album_id: None,
             reactions: vec![],
         };
         let text = msg.to_plain_text();
@@ -1432,6 +1450,7 @@ mod tests {
             download_files: vec![],
             content: None,
             reply_to_message_id: None,
+            media_album_id: None,
             reactions: vec![],
         };
         let json = serde_json::to_string(&msg).unwrap();
@@ -1458,6 +1477,7 @@ mod tests {
             download_files: vec![],
             content: None,
             reply_to_message_id: None,
+            media_album_id: None,
             reactions: vec![],
         };
         let json = serde_json::to_string(&msg).unwrap();
@@ -1541,6 +1561,7 @@ mod tests {
             download_files: vec![],
             content: None,
             reply_to_message_id: None,
+            media_album_id: None,
             reactions: vec![],
         }];
 
@@ -1566,6 +1587,7 @@ mod tests {
             download_files: vec![],
             content: None,
             reply_to_message_id: None,
+            media_album_id: None,
             reactions: vec![],
         }];
 
@@ -1619,6 +1641,7 @@ mod tests {
                 mime_type: Some("audio/mpeg".to_string()),
             }),
             reply_to_message_id: None,
+            media_album_id: None,
             reactions: vec![],
         };
 
@@ -1650,6 +1673,7 @@ mod tests {
             download_files: vec![],
             content: None,
             reply_to_message_id: None,
+            media_album_id: None,
             reactions: vec![],
         };
         let json = serde_json::to_string(&msg).unwrap();
@@ -1676,6 +1700,7 @@ mod tests {
             download_files: vec![],
             content: None,
             reply_to_message_id: None,
+            media_album_id: None,
             reactions: vec![],
         };
         let text = msg.to_plain_text();
@@ -1742,6 +1767,7 @@ mod tests {
             download_files: vec![],
             content: None,
             reply_to_message_id: None,
+            media_album_id: None,
             reactions: vec![],
         };
         let json = serde_json::to_string(&msg).unwrap();
@@ -1767,6 +1793,7 @@ mod tests {
             download_files: vec![],
             content: None,
             reply_to_message_id: None,
+            media_album_id: None,
             reactions: vec![],
         };
         let json = serde_json::to_string(&msg).unwrap();
@@ -1811,8 +1838,34 @@ mod tests {
             download_files: vec![],
             content: None,
             reply_to_message_id,
+            media_album_id: None,
             reactions: vec![],
         }
+    }
+
+    #[test]
+    fn message_info_json_names_its_album_and_omits_none() {
+        let mut part = replying(None);
+        part.media_album_id = Some(13_782_915_562_416_839);
+        let json = serde_json::to_value(&part).unwrap();
+        assert_eq!(json["media_album_id"], 13_782_915_562_416_839_i64);
+        // Through the serve proxy, as the reply target is.
+        let proxied: MessageInfo = serde_json::from_value(json).unwrap();
+        assert_eq!(proxied.media_album_id, Some(13_782_915_562_416_839));
+
+        let single = serde_json::to_value(replying(None)).unwrap();
+        assert!(single.get("media_album_id").is_none());
+    }
+
+    #[test]
+    fn a_poll_from_an_older_tg_reads_without_options() {
+        let older = serde_json::json!({
+            "kind": "poll", "question": "Lunch?", "option_count": 2, "total_voter_count": 4,
+            "is_anonymous": true, "is_closed": false, "poll_type": "regular",
+        });
+        let poll: MessageContentDetails = serde_json::from_value(older).unwrap();
+        let again = serde_json::to_value(&poll).unwrap();
+        assert!(again.get("options").is_none(), "{again}");
     }
 
     #[test]
