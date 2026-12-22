@@ -4993,6 +4993,8 @@ pub mod mock {
         pub listed: Arc<std::sync::atomic::AtomicUsize>,
         pub opened: Arc<std::sync::atomic::AtomicUsize>,
         pub viewed: std::sync::atomic::AtomicI64,
+        /// How often it was shut down.
+        pub shutdowns: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     /// What the reaction poll meets. All but the first three have one chat, due at once.
@@ -5021,6 +5023,7 @@ pub mod mock {
                 listed: Arc::default(),
                 opened: Arc::default(),
                 viewed: 0.into(),
+                shutdowns: Arc::default(),
             }
         }
     }
@@ -5041,6 +5044,7 @@ pub mod mock {
 
         async fn shutdown(&mut self) {
             use tdlib_rs::enums::{AuthorizationState, Update};
+            self.serving.shutdowns.fetch_add(1, Ordering::SeqCst);
             let _ = self.serving.updates.send(Update::AuthorizationState(
                 tdlib_rs::types::UpdateAuthorizationState {
                     authorization_state: AuthorizationState::Closed,

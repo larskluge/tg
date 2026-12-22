@@ -18,6 +18,9 @@ are a contract with Mycelium's Telegram consumer (its spec:
 - **Shutdown ends subscriptions first**, through a `watch` switch. A subscription never ends on
   its own, so without it every live subscriber held the drain for its full 5 s, on top of
   TDLib's close. Measured locally with one subscriber: `tg serve` stops in 2.1 s.
+- **A start that fails closes TDLib too.** What can fail once TDLib was asked to start is in
+  `start_and_bind`, and `serve_until` shuts the client down on any error of it: a process that exits
+  with its client open may crash in TDLib's teardown ([build-and-test.md](../build-and-test.md)).
 - **The peer's close is read, not written.** A subscription reads (and discards) the peer's
   input to see EOF, so a half-close ends it: `serve_client::stream` keeps its write half alive
   for exactly that reason. A peer that vanishes without a close is found by the heartbeat write.

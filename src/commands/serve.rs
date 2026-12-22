@@ -158,20 +158,15 @@ async fn serve_until<C: ServedClient, S: Future<Output = ()>>(
 
     // Attached before TDLib starts, so nothing it says of itself is missed.
     let tdlib = faults.is_on().then(|| client.updates().subscribe());
-    // Initialize TDLib once and wait for the post-auth update sync so every
-    // request served from here on sees a fully-synced cache.
-    client
-        .start()
-        .await
-        .inspect_err(|e| faults.report(Fault::TdlibNotStarted(e.into())))?;
-    match client.wait_for_sync().await {
-        Synced::TimedOut { online: true } => faults.report(Fault::TdlibNotSynced),
-        // Without a network there is nothing to sync with.
-        Synced::Done | Synced::TimedOut { online: false } | Synced::Interrupted => {}
-    }
-
-    let (listener, read_listener) = bind_sockets(&path, read_path.as_deref())
-        .inspect_err(|e| faults.report(Fault::SocketUnbound(e.into())))?;
+    let started = start_and_bind(&mut client, &path, read_path.as_deref(), stop, faults).await;
+    let ((listener, read_listener), stop) = match started {
+        Ok(started) => started,
+        Err(e) => {
+            // A process that exits with its TDLib client open may crash in TDLib's teardown.
+            client.shutdown().await;
+            return Err(e);
+        }
+    };
 
     // A subscription never ends on its own, so shutdown has to end it: without
     // this switch every live subscriber would hold the drain below for its full
@@ -179,8 +174,6 @@ async fn serve_until<C: ServedClient, S: Future<Output = ()>>(
     let (stop_subscriptions, shutdown) = watch::channel(false);
     let subscriptions = Subscriptions::new(client.updates(), shutdown);
     let client_arc = Arc::new(Mutex::new(client));
-
-    let stop = stop()?;
 
     if let Some(tdlib) = tdlib {
         tokio::spawn(report_tdlib_closing(
@@ -250,13 +243,37 @@ async fn serve_until<C: ServedClient, S: Future<Output = ()>>(
     let mut client = reclaim(client_arc, faults)?;
     client.shutdown().await;
 
-    // Best-effort socket cleanup.
-    let _ = std::fs::remove_file(&path);
-    if let Some(read_path) = &read_path {
-        let _ = std::fs::remove_file(read_path);
-    }
+    remove_sockets(&path, read_path.as_deref());
 
     Ok(())
+}
+
+/// Everything that can fail once TDLib was asked to start: start it, wait for its sync, bind the
+/// sockets, call `stop`. On an error no socket is left, and the client is the caller's to shut
+/// down.
+async fn start_and_bind<C: ServedClient, S>(
+    client: &mut C,
+    path: &Path,
+    read_path: Option<&Path>,
+    stop: impl FnOnce() -> Result<S>,
+    faults: &Faults,
+) -> Result<(Listeners, S)> {
+    // Initialize TDLib once and wait for the post-auth update sync so every
+    // request served from here on sees a fully-synced cache.
+    client
+        .start()
+        .await
+        .inspect_err(|e| faults.report(Fault::TdlibNotStarted(e.into())))?;
+    match client.wait_for_sync().await {
+        Synced::TimedOut { online: true } => faults.report(Fault::TdlibNotSynced),
+        // Without a network there is nothing to sync with.
+        Synced::Done | Synced::TimedOut { online: false } | Synced::Interrupted => {}
+    }
+
+    let listeners = bind_sockets(path, read_path)
+        .inspect_err(|e| faults.report(Fault::SocketUnbound(e.into())))?;
+    let stop = stop().inspect_err(|_| remove_sockets(path, read_path))?;
+    Ok((listeners, stop))
 }
 
 /// Take the client back from behind its lock, which no task may hold any more.
@@ -353,11 +370,11 @@ async fn accept_on(
     }
 }
 
+/// The full socket's listener and, where there is one, the read socket's.
+type Listeners = (UnixListener, Option<UnixListener>);
+
 /// Bind the full socket and, where there is one, the read socket: both or neither.
-fn bind_sockets(
-    path: &Path,
-    read_path: Option<&Path>,
-) -> Result<(UnixListener, Option<UnixListener>)> {
+fn bind_sockets(path: &Path, read_path: Option<&Path>) -> Result<Listeners> {
     let listener = bind_socket(path)?;
     eprintln!("tg serve: listening at {}", path.display());
     let Some(read_path) = read_path else {
@@ -373,6 +390,18 @@ fn bind_sockets(
             drop(listener);
             let _ = std::fs::remove_file(path);
             Err(e)
+        }
+    }
+}
+
+/// Remove the files of the sockets `tg serve` bound. One that stays is no more than a line on
+/// stderr: the next start removes it.
+fn remove_sockets(path: &Path, read_path: Option<&Path>) {
+    for path in std::iter::once(path).chain(read_path) {
+        if let Err(e) = std::fs::remove_file(path)
+            && e.kind() != ErrorKind::NotFound
+        {
+            eprintln!("tg serve: socket {} not removed: {e}", path.display());
         }
     }
 }
@@ -1311,6 +1340,109 @@ mod tests {
             .end()
             .await
         }
+    }
+
+    /// A `tg serve` that could not start: the error it ended with, how often it shut its client
+    /// down, and what it reported.
+    struct Unstarted {
+        error: TgError,
+        shutdowns: usize,
+        reported: Vec<(String, String, u64)>,
+    }
+
+    impl Unstarted {
+        async fn of(
+            client: MockClient,
+            path: &Path,
+            read_path: &Path,
+            stop: impl FnOnce() -> Result<std::future::Pending<()>>,
+        ) -> Self {
+            let kept = TempDir::new().unwrap();
+            let receiver = Receiver::start(Mood::Answers).await;
+            let faults = faults_to(&receiver, kept.path());
+            let shutdowns = client.serving.shutdowns.clone();
+            let setup = Setup {
+                path: path.to_path_buf(),
+                read_path: Some(read_path.to_path_buf()),
+                poll: None,
+            };
+            let served = tokio::time::timeout(LIMIT, serve_until(client, setup, stop, &faults));
+            let error = served.await.expect("tg serve ends").unwrap_err();
+            faults.finish(LIMIT).await;
+            Self {
+                error,
+                shutdowns: shutdowns.load(Ordering::SeqCst),
+                reported: receiver.faults(),
+            }
+        }
+    }
+
+    fn never_stops() -> Result<std::future::Pending<()>> {
+        Ok(std::future::pending())
+    }
+
+    #[tokio::test]
+    async fn a_start_that_fails_shuts_the_client_down() {
+        let dir = TempDir::new().unwrap();
+        let (full, read) = (dir.path().join("tg.sock"), dir.path().join("read.sock"));
+        let mut client = MockClient::default();
+        client.serving.start_error = Some(marked_refusal);
+
+        let ended = Unstarted::of(client, &full, &read, never_stops).await;
+        assert_eq!(ended.error.to_string(), marked_refusal().to_string());
+        assert_eq!(ended.shutdowns, 1);
+        assert_eq!(ended.reported, [once("tdlib.start", "TdLib.400")]);
+    }
+
+    #[tokio::test]
+    async fn a_socket_that_cannot_be_bound_shuts_the_client_down() {
+        let dir = TempDir::new().unwrap();
+        let short = dir.path().join("tg.sock");
+        // No socket can have a path this long.
+        let long = dir.path().join("x".repeat(120));
+        for (full, read) in [(&long, &short), (&short, &long)] {
+            let ended = Unstarted::of(MockClient::default(), full, read, never_stops).await;
+            assert!(
+                matches!(&ended.error, TgError::Io(e) if e.kind() == ErrorKind::InvalidInput),
+                "{}",
+                ended.error
+            );
+            assert_eq!(ended.shutdowns, 1);
+            assert_eq!(ended.reported, [once("socket.bind", "Io.InvalidInput")]);
+            assert!(!short.exists(), "both sockets or neither");
+        }
+    }
+
+    #[tokio::test]
+    async fn signal_handlers_that_fail_shut_the_client_down_and_leave_no_socket() {
+        let dir = TempDir::new().unwrap();
+        let (full, read) = (dir.path().join("tg.sock"), dir.path().join("read.sock"));
+        let stop = || {
+            assert!(full.exists() && read.exists(), "called once both are bound");
+            Err(marked_refusal())
+        };
+
+        let ended = Unstarted::of(MockClient::default(), &full, &read, stop).await;
+        assert_eq!(ended.error.to_string(), marked_refusal().to_string());
+        assert_eq!(ended.shutdowns, 1);
+        assert_eq!(ended.reported, []);
+        assert!(!full.exists() && !read.exists());
+    }
+
+    #[tokio::test]
+    async fn a_socket_that_cannot_be_prepared_ends_it_before_the_client_starts() {
+        let dir = TempDir::new().unwrap();
+        let (full, read) = (dir.path().join("a file"), dir.path().join("read.sock"));
+        std::fs::write(&full, "somebody else's").unwrap();
+        let mut client = MockClient::default();
+        client.serving.start_error = Some(marked_refusal);
+
+        let ended = Unstarted::of(client, &full, &read, never_stops).await;
+        let error = ended.error.to_string();
+        assert!(error.contains("is not a socket"), "{error}");
+        assert_eq!(ended.shutdowns, 0);
+        assert_eq!(ended.reported, [once("socket.prepare", "Other")]);
+        assert_eq!(std::fs::read(&full).unwrap(), b"somebody else's");
     }
 
     fn polling(poll: PollMeets) -> MockClient {
