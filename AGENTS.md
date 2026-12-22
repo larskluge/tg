@@ -22,6 +22,8 @@ GitHub issues moved here as `tg-gh<N>`, keeping their numbers). Storage, the Dol
 - `cli.rs` - Clap-based CLI definitions
 - `credentials.rs` - API credential loading/saving (`TG_API_ID`/`TG_API_HASH` and
   `credentials.json`)
+- `faults.rs` - `tg serve`'s own faults, sent to `TG_FAULTS_URL`: `Fault`, every one there is,
+  its site, kind and words, and `Faults`, which counts, keeps and sends them
 - `error.rs` - Custom error types using thiserror; use `TgError` variants and `Result<T>` alias
 - `client.rs` - TDLib client wrapper with `TelegramClient` trait for mocking
 - `media.rs` - `send`'s attachments: the `SendFile` wire mirror, the validated `MediaFile` with its
@@ -56,8 +58,9 @@ GitHub issues moved here as `tg-gh<N>`, keeping their numbers). Storage, the Dol
   user` and the `user_profile` event
 
 `tests/serve_integration.rs` runs the serve protocol over real sockets against a stub server, and
-the `tg` binary against it; `tests/mycelium_stream_contract.rs` reads Mycelium's stream consumer
-beside the events tg rings; `tests/agents_md.rs` keeps this file small ("Docs").
+the `tg` binary against it; `tests/faults.rs` runs the binary beside a stand-in receiver of
+faults; `tests/mycelium_stream_contract.rs` reads Mycelium's stream consumer beside the events tg
+rings; `tests/agents_md.rs` keeps this file small ("Docs").
 
 **Session storage:** `dirs::data_dir()/tg` (typically `~/Library/Application Support/tg` on macOS
 and `~/.local/share/tg` on Linux), including `credentials.json`
@@ -77,6 +80,9 @@ and `~/.local/share/tg` on Linux), including `credentials.json`
   reads `interaction_info.reactions`, `chat_type_kind` reads `is_channel`,
   `StreamEvent::from_update` maps TDLib updates to frames, `UserProfile::from_user` reads a TDLib
   user, `VoiceNote::tdlib_waveform` writes a waveform.
+- **What ends something inside `tg serve` is a `Fault`**, reported, or an expected state its code
+  names; one holds no text of an error's, a person's or a chat's, only `tg serve` sends any, and
+  only where `TG_FAULTS_URL` is set ([serve.md](docs/architecture/serve.md)).
 - **Entity offsets come from TDLib**: always `parse_text_entities`, never hand-rolled UTF-16
   offsets; under `HTML`, escape `&`, `<` and `>` unconditionally
   ([sending.md](docs/architecture/sending.md)).

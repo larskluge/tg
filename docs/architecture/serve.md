@@ -154,6 +154,50 @@ agent reports, blocks or leaves a real chat.
   and later, and `unknown command: …` before. The CLI is `tg report-chat --chat <id>`,
   `tg block --sender <id> [--unblock]` and `tg leave-chat --chat <id>`.
 
+**Its own faults (`TG_FAULTS_URL`, since 0.26.0):** what fails inside `tg serve` with nobody asking
+was a line on stderr alone. With the variable set it is also a JSON document sent to that address,
+in the fault protocol's version 1 (Medic's), so that it becomes a bug by itself. The document and the
+answer are in the README; `src/faults.rs` is all of it. What the code relies on:
+
+- **A `Fault` is what ended something, and `Fault` lists them all.** Its site is a literal and it is
+  made at one place, which a test holds; its kind is tg's own type or a number.
+
+| site | kind | when |
+|---|---|---|
+| `reaction-poll.stop` | `Dropped`, `Unverified` | the poll stopped on its own guard, until a restart |
+| `reaction-poll.close` | the error's | the poll ended with a chat TDLib would not close; once, however many |
+| `reaction-poll.panic`, `connection.panic`, `serve.panic` | `Panic` | a panic in the poll, in a connection, or anywhere else (TDLib's receive loop is a thread of its own) |
+| `socket.prepare`, `socket.bind`, `socket.accept` | the error's | a socket that could not be made ready, bound or accepted on |
+| `tdlib.start` | the error's | TDLib did not reach a signed-in session |
+| `tdlib.sync` | `TimedOut` | TDLib had reached Telegram and did not finish its sync within the wait |
+| `tdlib.close` | `LoggedOut`, `Closed` | TDLib closed while `tg serve` was running; every request fails from then on |
+| `tdlib.reclaim` | `StillHeld` | a task still held the client at shutdown, so TDLib was not closed |
+
+- **An error's kind is its type and number** (`Cause`): a `TgError`'s variant, `TdLib.<code>`, or
+  `Io.<ErrorKind>` with the system's number in the words. Never its text, which holds names and ids.
+- **Expected, and so not reported:** a client that went away, also before it was accepted; Telegram's
+  "Too Many Requests"; no network, and a sync that timed out before TDLib had reached Telegram; a chat
+  that is gone when it is to be closed; the shutdown, whose switch ends the watch for TDLib's
+  `authorizationStateClosed` before `tg serve` closes TDLib itself. A failed poll of one chat is
+  neither: the round goes on. An error answered over the socket is the caller's.
+- **Panics come from the process's panic hook**, as they happen: a task's `JoinHandle` tells only who
+  joins it, which is at shutdown. The task is known by a task-local (`in_task`). The report holds the
+  module and line when the panic is in tg's own code, and never its message, which stays on stderr.
+- **Nobody waits.** `report` counts, writes one small file and returns; one task sends. The first of a
+  site and kind goes at once, repeats within ten minutes add to its count, and what is kept goes with
+  the next report or start: no timer, no retry. However fast something fails (an accept that fails in
+  a loop), it is one file and one request a window.
+- **What is not taken is kept** in `faults/` in the data directory, a file per site and kind, at most
+  50. `202` with `filed` or `invalid` lets go of a document; no answer within 5 s, or any other one,
+  does not. A send that fails is a line on stderr and never a fault: the sending task's own panic is
+  not reported. At its end `tg serve` gives a report still on its way at most 2 s.
+- **The address is used as given**: no redirect, no proxy, and it is never printed.
+- **Off is nothing at all**: no hook, no task, no folder. A value that is no http address is off too,
+  with a line: Telegram does not go down over it.
+- **Tests** send to a stand-in that holds each document to the protocol's rules (`faults::stand_in`),
+  and those rules agree with the protocol's own cases where `MEDIC_HOME` says they are checked out.
+  Never provoke a fault on a running server: it would be reported.
+
 **Serve request strictness:** `SendRequest`, its nested `media::SendFile`, `ReactRequest`,
 `DeleteChatRequest`, `ReportChatRequest`, `BlockRequest` and `LeaveChatRequest` — the requests that
 change a chat — are the only serve request structs carrying `#[serde(deny_unknown_fields)]`. The others are deliberately open: `WhoamiRequest{}` backs

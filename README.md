@@ -249,6 +249,22 @@ nothing. A reader that must never write to a chat is given only this one, in a d
 own, so it cannot reach the full socket: Mycelium on the server. Unset or empty, there is none; the
 same path as the full socket refuses to start.
 
+`TG_FAULTS_URL=http://…` (since 0.26.0) sends the server's own failures there: each one that nobody
+asked for (the reaction poll stopping, a panic, a socket that cannot be bound, TDLib not starting or
+closing by itself) as a JSON document in a `POST`, with no message, name, phone number, chat id or path in it.
+Unset or empty, which is the default, nothing is sent or kept; no other command reads it.
+
+```json
+{"faults": [{"v": 1, "id": "3f2b8c1e-5d4a-4e6f-9a7b-1c2d3e4f5a6b", "app": "tg", "repo": "tg",
+  "site": "reaction-poll.stop", "kind": "Unverified", "count": 1,
+  "first": "2026-12-22T14:03:07.120Z", "last": "2026-12-22T14:03:07.120Z",
+  "build": "0.26.0", "platform": "Linux", "detail": "The reaction poll stopped: …"}]}
+```
+
+The receiver answers `202` with `{"results": ["filed"]}`, one result per document, in order: `filed`,
+or `invalid: <field>: <why>`. Anything else, and tg keeps them (at most 50 kinds, in `faults/` in its
+data directory) for its next report or start.
+
 The socket is created with `0600` permissions. Concurrent connections are accepted, but TDLib calls are serialised internally — slow commands (e.g. `download`) block the channel until they complete.
 
 **Operational notes:**

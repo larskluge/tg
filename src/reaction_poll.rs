@@ -29,6 +29,7 @@ use tokio::sync::{Mutex, broadcast, watch};
 use tokio::time::Instant;
 
 use crate::error::{Result, TgError};
+use crate::faults::{Fault, Faults};
 
 /// The variable that switches the poll: unset or `on` polls, `off` does not.
 pub const ENV: &str = "TG_REACTION_POLL";
@@ -350,6 +351,17 @@ pub async fn poll_chat<S: PollSource + ?Sized>(source: &S, chat_id: i64, now_uni
     }
 }
 
+/// Whether a chat that TDLib would not close is no fault: it is gone, which is as good as closed,
+/// or Telegram asked for patience.
+fn needs_no_close(e: &TgError) -> bool {
+    match e {
+        TgError::TdLibRefused { tdlib, .. } => {
+            tdlib.code == 429 || tdlib.message == "Chat not found"
+        }
+        _ => false,
+    }
+}
+
 /// The poll's own timings, apart from the tiers.
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
@@ -426,6 +438,7 @@ pub struct Poller<S: PollSource + 'static> {
     shutdown: watch::Receiver<bool>,
     timing: Timing,
     clock: Box<dyn Fn() -> i64 + Send + Sync>,
+    faults: Faults,
     last_polled: HashMap<i64, Instant>,
     polled_at: HashMap<i64, Instant>,
     /// Chats whose `closeChat` failed: closed again before every round and when the poll ends.
@@ -437,13 +450,15 @@ pub struct Poller<S: PollSource + 'static> {
 }
 
 impl<S: PollSource + 'static> Poller<S> {
-    /// `clock` is the time in Unix seconds, against which a message's date is read.
+    /// `clock` is the time in Unix seconds, against which a message's date is read; `faults` hears
+    /// of the poll stopping by itself.
     pub fn new(
         client: Arc<Mutex<S>>,
         updates: broadcast::Receiver<Update>,
         shutdown: watch::Receiver<bool>,
         timing: Timing,
         clock: Box<dyn Fn() -> i64 + Send + Sync>,
+        faults: Faults,
     ) -> Self {
         Self {
             client,
@@ -451,6 +466,7 @@ impl<S: PollSource + 'static> Poller<S> {
             shutdown,
             timing,
             clock,
+            faults,
             last_polled: HashMap::new(),
             polled_at: HashMap::new(),
             left_open: HashSet::new(),
@@ -469,23 +485,33 @@ impl<S: PollSource + 'static> Poller<S> {
              or 60 min by their last message's age ({ENV}=off turns it off)"
         );
         let stop = self.rounds().await;
-        self.close_left_open().await;
+        // The last try: what stays open now stays open. Once, however many chats it is.
+        let refused = self.close_left_open().await;
+        if let Some(e) = refused.iter().find(|e| !needs_no_close(e)) {
+            self.faults.report(Fault::PollLeftOpen(e.into()));
+        }
         match stop {
             Stop::Shutdown => {}
-            Stop::Dropped { before, after } => eprintln!(
-                "tg serve: reaction poll STOPPED: something of a chat was read while it was \
-                 polled ({before} before, {after} after; the inbox's read mark {}); nothing more \
-                 is polled until tg serve restarts",
-                if after.last_read_inbox_message_id > before.last_read_inbox_message_id {
-                    "moved"
-                } else {
-                    "stayed"
-                }
-            ),
-            Stop::Unverified => eprintln!(
-                "tg serve: reaction poll STOPPED: a chat's read state could not be read after its \
-                 messages were reported; nothing more is polled until tg serve restarts"
-            ),
+            Stop::Dropped { before, after } => {
+                self.faults.report(Fault::PollDropped);
+                eprintln!(
+                    "tg serve: reaction poll STOPPED: something of a chat was read while it was \
+                     polled ({before} before, {after} after; the inbox's read mark {}); nothing \
+                     more is polled until tg serve restarts",
+                    if after.last_read_inbox_message_id > before.last_read_inbox_message_id {
+                        "moved"
+                    } else {
+                        "stayed"
+                    }
+                );
+            }
+            Stop::Unverified => {
+                self.faults.report(Fault::PollUnverified);
+                eprintln!(
+                    "tg serve: reaction poll STOPPED: a chat's read state could not be read after \
+                     its messages were reported; nothing more is polled until tg serve restarts"
+                );
+            }
         }
         stop
     }
@@ -668,8 +694,10 @@ impl<S: PollSource + 'static> Poller<S> {
     }
 
     /// Close again every chat whose `closeChat` failed. One TDLib leaves open receives all of its
-    /// updates; it is no read, but it is not what the poll is for.
-    async fn close_left_open(&mut self) {
+    /// updates; it is no read, but it is not what the poll is for. Returns why each that is still
+    /// open would not close.
+    async fn close_left_open(&mut self) -> Vec<TgError> {
+        let mut refused = Vec::new();
         let chats: Vec<i64> = self.left_open.iter().copied().collect();
         for chat_id in chats {
             let closed = {
@@ -680,9 +708,13 @@ impl<S: PollSource + 'static> Poller<S> {
                 Ok(()) => {
                     self.left_open.remove(&chat_id);
                 }
-                Err(e) => self.say_error("closing a chat again", &e),
+                Err(e) => {
+                    self.say_error("closing a chat again", &e);
+                    refused.push(e);
+                }
             }
         }
+        refused
     }
 
     /// Say an error the first time its text is seen. TDLib's errors for these calls are fixed
@@ -1221,6 +1253,7 @@ mod tests {
             shutdown,
             timing(),
             Box::new(move || clock.load(Ordering::SeqCst)),
+            Faults::off(),
         );
         let task = tokio::spawn(poller.run());
         for _ in 0..10 {
@@ -1415,6 +1448,7 @@ mod tests {
                 let clock = clock.clone();
                 move || clock.load(Ordering::SeqCst)
             }),
+            Faults::off(),
         );
         assert!(poller.round().await.is_none());
         let ring = |chat_id: i64| {

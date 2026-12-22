@@ -1,10 +1,11 @@
 use std::io::ErrorKind;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tdlib_rs::enums::Update;
+use async_trait::async_trait;
+use tdlib_rs::enums::{AuthorizationState, Update};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
@@ -14,9 +15,11 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Mutex, broadcast, watch};
 use tokio::task::JoinSet;
 
-use crate::client::{TdLibClient, TelegramClient};
+use crate::client::{Synced, TdLibClient, TelegramClient};
+use crate::credentials::tg_data_dir;
 use crate::error::{Result, TgError};
-use crate::reaction_poll;
+use crate::faults::{self, Fault, Faults, Task, in_task};
+use crate::reaction_poll::{self, PollSource};
 use crate::serve::{self, RequestEnvelope, ResponseEnvelope, StreamEvent};
 
 /// Maximum time to wait for in-flight per-connection tasks to drain after the
@@ -50,10 +53,43 @@ impl Subscriptions {
     }
 }
 
+/// The client `tg serve` owns: what it asks of one besides answering requests and the poll.
+#[async_trait]
+pub trait ServedClient: TelegramClient + PollSource + 'static {
+    async fn start(&mut self) -> Result<()>;
+    async fn wait_for_sync(&mut self) -> Synced;
+    fn updates(&self) -> broadcast::Sender<Update>;
+    async fn shutdown(&mut self);
+}
+
+#[async_trait]
+impl ServedClient for TdLibClient {
+    async fn start(&mut self) -> Result<()> {
+        TdLibClient::start(self).await
+    }
+    async fn wait_for_sync(&mut self) -> Synced {
+        TdLibClient::wait_for_sync(self).await
+    }
+    fn updates(&self) -> broadcast::Sender<Update> {
+        TdLibClient::updates(self)
+    }
+    async fn shutdown(&mut self) {
+        TdLibClient::shutdown(self).await
+    }
+}
+
+/// Where `tg serve` listens, and whether it polls.
+struct Setup {
+    path: PathBuf,
+    read_path: Option<PathBuf>,
+    /// The poll's timing; `None`: it is off.
+    poll: Option<reaction_poll::Timing>,
+}
+
 /// Run the long-lived serve loop until SIGTERM/SIGINT or unrecoverable error.
 ///
 /// Takes ownership of `client` and is responsible for shutting it down on exit.
-pub async fn run(mut client: TdLibClient) -> Result<()> {
+pub async fn run(client: TdLibClient) -> Result<()> {
     let path = serve::socket_path().ok_or_else(|| {
         TgError::Other("TG_SERVE_SOCKET is empty; refusing to start tg serve".to_string())
     })?;
@@ -67,35 +103,75 @@ pub async fn run(mut client: TdLibClient) -> Result<()> {
     }
 
     // Read before anything starts, so a bad value refuses to serve rather than half-starting.
-    let reaction_poll = reaction_poll::setting(std::env::var_os(reaction_poll::ENV).as_deref())?;
+    let poll = match reaction_poll::setting(std::env::var_os(reaction_poll::ENV).as_deref())? {
+        reaction_poll::Setting::On => Some(reaction_poll::Timing::default()),
+        reaction_poll::Setting::Off => None,
+    };
+    let setup = Setup {
+        path,
+        read_path,
+        poll,
+    };
 
-    prepare_socket_path(&path).await?;
-    if let Some(read_path) = &read_path {
-        prepare_socket_path(read_path).await?;
-    }
+    let faults = Faults::from_env(
+        std::env::var_os(faults::ENV).as_deref(),
+        tg_data_dir().join("faults"),
+    );
+    faults.report_panics();
+    let served = serve_until(client, setup, stop_signal, &faults).await;
+    faults.finish(faults::FINISH_TIMEOUT).await;
+    served
+}
 
+/// Install the handlers of the signals that stop `tg serve`; what is returned resolves with the
+/// first of them.
+fn stop_signal() -> Result<impl Future<Output = ()>> {
+    let mut sigterm = signal(SignalKind::terminate())
+        .map_err(|e| TgError::Other(format!("install sigterm handler: {e}")))?;
+    let mut sigint = signal(SignalKind::interrupt())
+        .map_err(|e| TgError::Other(format!("install sigint handler: {e}")))?;
+    Ok(async move {
+        tokio::select! {
+            _ = sigterm.recv() => {}
+            _ = sigint.recv() => {}
+        }
+    })
+}
+
+/// Serve on `client` until what `stop` returns resolves. `stop` is called once the sockets are
+/// bound: until then a signal ends the process as it would any other.
+async fn serve_until<C: ServedClient, S: Future<Output = ()>>(
+    mut client: C,
+    setup: Setup,
+    stop: impl FnOnce() -> Result<S>,
+    faults: &Faults,
+) -> Result<()> {
+    let Setup {
+        path,
+        read_path,
+        poll,
+    } = setup;
+
+    prepare_sockets(&path, read_path.as_deref())
+        .await
+        .inspect_err(|e| faults.report(Fault::SocketUnprepared(e.into())))?;
+
+    // Attached before TDLib starts, so nothing it says of itself is missed.
+    let tdlib = faults.is_on().then(|| client.updates().subscribe());
     // Initialize TDLib once and wait for the post-auth update sync so every
     // request served from here on sees a fully-synced cache.
-    client.start().await?;
-    client.wait_for_sync().await;
+    client
+        .start()
+        .await
+        .inspect_err(|e| faults.report(Fault::TdlibNotStarted(e.into())))?;
+    match client.wait_for_sync().await {
+        Synced::TimedOut { online: true } => faults.report(Fault::TdlibNotSynced),
+        // Without a network there is nothing to sync with.
+        Synced::Done | Synced::TimedOut { online: false } | Synced::Interrupted => {}
+    }
 
-    let listener = bind_socket(&path)?;
-    eprintln!("tg serve: listening at {}", path.display());
-    let read_listener = match &read_path {
-        None => None,
-        Some(read_path) => match bind_socket(read_path) {
-            Ok(read_listener) => {
-                eprintln!("tg serve: reads only at {}", read_path.display());
-                Some(read_listener)
-            }
-            Err(e) => {
-                // Clean up the full socket before bailing.
-                drop(listener);
-                let _ = std::fs::remove_file(&path);
-                return Err(e);
-            }
-        },
-    };
+    let (listener, read_listener) = bind_sockets(&path, read_path.as_deref())
+        .inspect_err(|e| faults.report(Fault::SocketUnbound(e.into())))?;
 
     // A subscription never ends on its own, so shutdown has to end it: without
     // this switch every live subscriber would hold the drain below for its full
@@ -104,43 +180,45 @@ pub async fn run(mut client: TdLibClient) -> Result<()> {
     let subscriptions = Subscriptions::new(client.updates(), shutdown);
     let client_arc = Arc::new(Mutex::new(client));
 
-    let mut sigterm = signal(SignalKind::terminate())
-        .map_err(|e| TgError::Other(format!("install sigterm handler: {e}")))?;
-    let mut sigint = signal(SignalKind::interrupt())
-        .map_err(|e| TgError::Other(format!("install sigint handler: {e}")))?;
+    let stop = stop()?;
+
+    if let Some(tdlib) = tdlib {
+        tokio::spawn(report_tdlib_closing(
+            tdlib,
+            subscriptions.shutdown.clone(),
+            faults.clone(),
+        ));
+    }
 
     // The reaction poll takes the client lock only while it reads or polls one chat, and ends with
     // the subscriptions at shutdown: it must be gone before the client is reclaimed below, so it
     // starts only once nothing between here and that point can return early.
-    let poller = match reaction_poll {
-        reaction_poll::Setting::On => Some(tokio::spawn(
+    let poller = match poll {
+        Some(timing) => Some(tokio::spawn(in_task(
+            Task::ReactionPoll,
             reaction_poll::Poller::new(
                 client_arc.clone(),
                 subscriptions.updates.subscribe(),
                 subscriptions.shutdown.clone(),
-                reaction_poll::Timing::default(),
+                timing,
                 Box::new(|| chrono::Utc::now().timestamp()),
+                faults.clone(),
             )
             .run(),
-        )),
-        reaction_poll::Setting::Off => {
+        ))),
+        None => {
             eprintln!("tg serve: reaction poll off ({}=off)", reaction_poll::ENV);
             None
         }
     };
 
-    let stop = async {
-        tokio::select! {
-            _ = sigterm.recv() => {}
-            _ = sigint.recv() => {}
-        }
-    };
     // Returns once it has stopped accepting: both listeners are gone.
     let mut tasks = accept_until(
         listener,
         read_listener,
         client_arc.clone(),
         subscriptions,
+        faults.clone(),
         stop,
     )
     .await;
@@ -169,9 +247,7 @@ pub async fn run(mut client: TdLibClient) -> Result<()> {
     }
 
     // Reclaim client and shut down TDLib cleanly.
-    let mut client = Arc::try_unwrap(client_arc)
-        .map_err(|_| TgError::Other("could not reclaim TDLib client at shutdown".to_string()))?
-        .into_inner();
+    let mut client = reclaim(client_arc, faults)?;
     client.shutdown().await;
 
     // Best-effort socket cleanup.
@@ -183,6 +259,45 @@ pub async fn run(mut client: TdLibClient) -> Result<()> {
     Ok(())
 }
 
+/// Take the client back from behind its lock, which no task may hold any more.
+fn reclaim<C>(client: Arc<Mutex<C>>, faults: &Faults) -> Result<C> {
+    Arc::try_unwrap(client).map(Mutex::into_inner).map_err(|_| {
+        faults.report(Fault::ClientNotReclaimed);
+        TgError::Other("could not reclaim TDLib client at shutdown".to_string())
+    })
+}
+
+/// Report TDLib closing while `tg serve` runs, which nothing else would notice: every request
+/// fails from then on. Ends at shutdown, before `tg serve` closes TDLib itself.
+async fn report_tdlib_closing(
+    mut updates: broadcast::Receiver<Update>,
+    mut shutdown: watch::Receiver<bool>,
+    faults: Faults,
+) {
+    let mut logged_out = false;
+    loop {
+        let update = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stop| *stop) => return,
+            update = updates.recv() => update,
+        };
+        let state = match update {
+            Ok(Update::AuthorizationState(update)) => update.authorization_state,
+            // Closed is the last update there is, so falling behind cannot lose it.
+            Ok(_) | Err(RecvError::Lagged(_)) => continue,
+            // The client is gone, and `tg serve` with it.
+            Err(RecvError::Closed) => return,
+        };
+        match state {
+            AuthorizationState::LoggingOut => logged_out = true,
+            AuthorizationState::Closed => {
+                return faults.report(Fault::TdlibClosed { logged_out });
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Accept connections on both sockets until `stop` resolves, each served on a
 /// task of its own with the [`serve::Access`] of the socket it came in on.
 /// Returns the connections' tasks, for the caller to drain; the listeners are
@@ -192,7 +307,8 @@ async fn accept_until<C: TelegramClient + 'static>(
     read_listener: Option<UnixListener>,
     client: Arc<Mutex<C>>,
     subscriptions: Subscriptions,
-    stop: impl std::future::Future<Output = ()>,
+    faults: Faults,
+    stop: impl Future<Output = ()>,
 ) -> JoinSet<()> {
     let mut tasks = JoinSet::new();
     tokio::pin!(stop);
@@ -206,15 +322,25 @@ async fn accept_until<C: TelegramClient + 'static>(
             Ok((stream, _)) => {
                 let client = client.clone();
                 let subscriptions = subscriptions.clone();
-                tasks.spawn(async move {
+                tasks.spawn(in_task(Task::Connection, async move {
+                    // No fault: the client went away, or sent what is no request.
                     if let Err(e) = handle_connection(stream, client, subscriptions, access).await {
                         eprintln!("tg serve: connection error: {e}");
                     }
-                });
+                }));
             }
-            Err(e) => eprintln!("tg serve: accept error: {e}"),
+            Err(e) => not_accepted(&e, &faults),
         }
     }
+}
+
+/// A connection that could not be accepted: a fault, unless its client was gone before it could
+/// be.
+fn not_accepted(e: &std::io::Error, faults: &Faults) {
+    if e.kind() != ErrorKind::ConnectionAborted {
+        faults.report(Fault::SocketNotAccepted(e.into()));
+    }
+    eprintln!("tg serve: accept error: {e}");
 }
 
 /// Accept on `listener`, or wait forever when there is none.
@@ -224,6 +350,30 @@ async fn accept_on(
     match listener {
         Some(listener) => listener.accept().await,
         None => std::future::pending().await,
+    }
+}
+
+/// Bind the full socket and, where there is one, the read socket: both or neither.
+fn bind_sockets(
+    path: &Path,
+    read_path: Option<&Path>,
+) -> Result<(UnixListener, Option<UnixListener>)> {
+    let listener = bind_socket(path)?;
+    eprintln!("tg serve: listening at {}", path.display());
+    let Some(read_path) = read_path else {
+        return Ok((listener, None));
+    };
+    match bind_socket(read_path) {
+        Ok(read_listener) => {
+            eprintln!("tg serve: reads only at {}", read_path.display());
+            Ok((listener, Some(read_listener)))
+        }
+        Err(e) => {
+            // Clean up the full socket before bailing.
+            drop(listener);
+            let _ = std::fs::remove_file(path);
+            Err(e)
+        }
     }
 }
 
@@ -254,6 +404,15 @@ fn bind_with_restricted_umask(path: &Path) -> Result<UnixListener> {
         libc::umask(prev);
     }
     result
+}
+
+/// [`prepare_socket_path`], for each socket there is.
+async fn prepare_sockets(path: &Path, read_path: Option<&Path>) -> Result<()> {
+    prepare_socket_path(path).await?;
+    match read_path {
+        Some(read_path) => prepare_socket_path(read_path).await,
+        None => Ok(()),
+    }
 }
 
 /// Prepare the socket path: detect "already running", remove stale sockets,
@@ -572,7 +731,13 @@ fn extract_id(line: &str) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
+    use tempfile::TempDir;
+
     use super::*;
+    use crate::client::mock::{MockClient, PollMeets, Serving};
+    use crate::faults::stand_in::{Mood, Receiver, faults_to, once, report_panics_to};
 
     #[test]
     fn extract_id_from_partial_request() {
@@ -638,9 +803,6 @@ mod tests {
 
     #[tokio::test]
     async fn handle_connection_rejects_oversized_line_and_closes() {
-        use crate::client::mock::MockClient;
-        use tempfile::TempDir;
-
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("big.sock");
         let listener = UnixListener::bind(&path).unwrap();
@@ -918,9 +1080,6 @@ mod tests {
 
     #[tokio::test]
     async fn subscribe_acks_then_streams_events_without_the_client_lock() {
-        use crate::client::mock::MockClient;
-        use tempfile::TempDir;
-
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("sub.sock");
         let listener = UnixListener::bind(&path).unwrap();
@@ -973,9 +1132,6 @@ mod tests {
 
     #[tokio::test]
     async fn the_read_socket_refuses_what_changes_a_chat_and_the_full_one_takes_it() {
-        use crate::client::mock::MockClient;
-        use tempfile::TempDir;
-
         let dir = TempDir::new().unwrap();
         let full = dir.path().join("full.sock");
         let read = dir.path().join("read.sock");
@@ -996,6 +1152,7 @@ mod tests {
             Some(UnixListener::bind(&read).unwrap()),
             client.clone(),
             subscriptions,
+            Faults::off(),
             async {
                 let _ = stopped.await;
             },
@@ -1051,5 +1208,380 @@ mod tests {
             UnixStream::connect(&read).await.is_err(),
             "the read listener is gone"
         );
+    }
+
+    /// What must never be in a fault, in every error and panic the paths below meet: a message's
+    /// text, a name, a phone number and a chat's id. All fictional.
+    const MARKS: [&str; 4] = [
+        "meet me at the mill",
+        "Olga Marsh",
+        "15555550147",
+        "1234500777",
+    ];
+    const MARKED: &str = "Olga Marsh (+15555550147) in -1001234500777: meet me at the mill";
+
+    fn marked_refusal() -> TgError {
+        refusal(400, MARKED)
+    }
+
+    fn refusal(code: i32, message: &str) -> TgError {
+        TgError::from(tdlib_rs::types::Error {
+            code,
+            message: message.to_string(),
+        })
+    }
+
+    const LIMIT: Duration = Duration::from_secs(10);
+
+    /// `tg serve` on a mocked client, its faults going to a stand-in receiver.
+    struct Served {
+        path: PathBuf,
+        stop: tokio::sync::oneshot::Sender<()>,
+        task: tokio::task::JoinHandle<Result<()>>,
+        faults: Faults,
+    }
+
+    impl Served {
+        /// Start it with its socket at `path`, polling at once when the client has anything for
+        /// the poll.
+        fn start(client: MockClient, path: PathBuf, faults: &Faults) -> Self {
+            let polls = !matches!(client.serving.poll, PollMeets::NoChat);
+            let setup = Setup {
+                path: path.clone(),
+                read_path: None,
+                poll: polls.then(|| reaction_poll::Timing {
+                    start_delay: Duration::ZERO,
+                    tick: Duration::from_millis(20),
+                    pace: Duration::ZERO,
+                    ..Default::default()
+                }),
+            };
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let reporting = faults.clone();
+            let task = tokio::spawn(async move {
+                let stop = || {
+                    Ok(async {
+                        let _ = stopped.await;
+                    })
+                };
+                serve_until(client, setup, stop, &reporting).await
+            });
+            Self {
+                path,
+                stop,
+                task,
+                faults: faults.clone(),
+            }
+        }
+
+        /// Wait until it answers at its socket.
+        async fn listening(&self) {
+            tokio::time::timeout(LIMIT, async {
+                while UnixStream::connect(&self.path).await.is_err() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("tg serve listens");
+        }
+
+        /// Let it end by itself, as it does when it cannot start, and its faults go out.
+        async fn end(self) -> Result<()> {
+            let ended = tokio::time::timeout(LIMIT, self.task).await;
+            self.faults.finish(LIMIT).await;
+            ended.expect("tg serve ends").unwrap()
+        }
+
+        /// Stop it as a signal would, and let its faults go out.
+        async fn stop(self) -> Result<()> {
+            let Self {
+                path,
+                stop,
+                task,
+                faults,
+            } = self;
+            stop.send(()).unwrap();
+            let (stop, _) = tokio::sync::oneshot::channel();
+            Self {
+                path,
+                stop,
+                task,
+                faults,
+            }
+            .end()
+            .await
+        }
+    }
+
+    fn polling(poll: PollMeets) -> MockClient {
+        MockClient {
+            serving: Serving {
+                poll,
+                ..Serving::default()
+            },
+            ..MockClient::default()
+        }
+    }
+
+    async fn until(what: &str, holds: impl Fn() -> bool) {
+        tokio::time::timeout(LIMIT, async {
+            while !holds() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("within {LIMIT:?}: {what}"));
+    }
+
+    /// Serve until the poll has met `poll`, and stop: a poll of a chat, once begun, goes through.
+    async fn serve_a_poll(poll: PollMeets, path: PathBuf, faults: &Faults) {
+        let client = polling(poll);
+        let listed = client.serving.listed.clone();
+        let opened = client.serving.opened.clone();
+        let served = Served::start(client, path, faults);
+        served.listening().await;
+        let met = move || match poll {
+            PollMeets::NoChat => true,
+            PollMeets::Panic(_) => listed.load(Ordering::SeqCst) > 0,
+            // A round after a round.
+            PollMeets::NoList(_) => listed.load(Ordering::SeqCst) > 1,
+            _ => opened.load(Ordering::SeqCst) > 0,
+        };
+        until("the poll has met it", met).await;
+        served.stop().await.unwrap();
+    }
+
+    fn authorization(state: AuthorizationState) -> Update {
+        Update::AuthorizationState(tdlib_rs::types::UpdateAuthorizationState {
+            authorization_state: state,
+        })
+    }
+
+    const WHOAMI: &str = r#"{"id":"w","cmd":"whoami","args":{}}"#;
+    const CHATS: &str = r#"{"id":"c","cmd":"chats","args":{}}"#;
+
+    /// Ask for something whose answer is a panic: the connection ends without one.
+    async fn ask_and_break(path: &Path, line: &str) {
+        let mut stream = UnixStream::connect(path).await.unwrap();
+        stream.write_all(line.as_bytes()).await.unwrap();
+        stream.write_all(b"\n").await.unwrap();
+        let mut answer = String::new();
+        let read = tokio::time::timeout(LIMIT, stream.read_to_string(&mut answer)).await;
+        assert!(matches!(read, Ok(Ok(0)) | Ok(Err(_))), "{answer}");
+    }
+
+    /// Drive every path that reports, each error and panic on it carrying [`MARKED`]. Returns
+    /// once all of it has been sent.
+    async fn fail_in_every_way(dir: &TempDir, faults: &Faults) {
+        let _panics = report_panics_to(faults).await;
+        let at = |name: &str| dir.path().join(name);
+
+        // What keeps it from starting: a file where the socket goes, a path no socket can have,
+        // and TDLib.
+        std::fs::write(at("a file"), MARKED).unwrap();
+        for path in [at("a file"), at(&format!("{MARKED} {}", "x".repeat(120)))] {
+            let served = Served::start(MockClient::default(), path, faults);
+            assert!(served.end().await.is_err());
+        }
+        let mut client = MockClient::default();
+        client.serving.start_error = Some(marked_refusal);
+        let served = Served::start(client, at("start.sock"), faults);
+        assert!(served.end().await.is_err());
+
+        // What stops the poll, or leaves a chat open.
+        for (name, poll) in [
+            ("read.sock", PollMeets::ARead),
+            ("state.sock", PollMeets::NoState(marked_refusal)),
+            ("panic.sock", PollMeets::Panic(MARKED)),
+            ("close.sock", PollMeets::NoClose(marked_refusal)),
+        ] {
+            serve_a_poll(poll, at(name), faults).await;
+        }
+
+        // TDLib that did not finish its sync, a request that panics, and TDLib closing, with and
+        // without having logged out.
+        for (name, log_out) in [("out.sock", true), ("closed.sock", false)] {
+            let mut client = MockClient {
+                get_me_panics: Some(MARKED.to_string()),
+                ..MockClient::default()
+            };
+            client.serving.synced = Synced::TimedOut { online: true };
+            let tdlib = client.serving.updates.clone();
+            let served = Served::start(client, at(name), faults);
+            served.listening().await;
+            ask_and_break(&served.path, WHOAMI).await;
+            // Without a receiver of faults nobody listens to these, and a send says so.
+            if log_out {
+                let _ = tdlib.send(authorization(AuthorizationState::LoggingOut));
+            }
+            let _ = tdlib.send(authorization(AuthorizationState::Closed));
+            until("TDLib's updates are read", || tdlib.is_empty()).await;
+            served.stop().await.unwrap();
+        }
+
+        // What no mocked client can bring about: an accept that fails, a client still held, and a
+        // panic in no task, as in TDLib's receive loop.
+        not_accepted(&std::io::Error::other(MARKED), faults);
+        let held = Arc::new(Mutex::new(MARKED));
+        let _by_a_task = held.clone();
+        assert!(reclaim(held, faults).is_err());
+        std::thread::spawn(|| panic!("{MARKED}"))
+            .join()
+            .unwrap_err();
+        faults.finish(LIMIT).await;
+    }
+
+    #[tokio::test]
+    async fn everything_that_fails_is_reported_and_no_report_holds_a_text_of_anybodys() {
+        let dir = TempDir::new().unwrap();
+        let receiver = Receiver::start(Mood::Answers).await;
+        fail_in_every_way(&dir, &faults_to(&receiver, dir.path())).await;
+
+        // Each once, but for what the last two servers did alike, whose repeats were counted.
+        let mut seen = receiver.faults();
+        seen.sort();
+        seen.dedup();
+        assert_eq!(
+            seen,
+            [
+                once("connection.panic", "Panic"),
+                once("reaction-poll.close", "TdLib.400"),
+                once("reaction-poll.panic", "Panic"),
+                once("reaction-poll.stop", "Dropped"),
+                once("reaction-poll.stop", "Unverified"),
+                once("serve.panic", "Panic"),
+                once("socket.accept", "Io.Other"),
+                once("socket.bind", "Io.InvalidInput"),
+                once("socket.prepare", "Other"),
+                once("tdlib.close", "Closed"),
+                once("tdlib.close", "LoggedOut"),
+                once("tdlib.reclaim", "StillHeld"),
+                once("tdlib.start", "TdLib.400"),
+                once("tdlib.sync", "TimedOut"),
+            ]
+        );
+        let raw = receiver.raw();
+        for mark in MARKS {
+            assert!(!raw.contains(mark), "{mark} was sent: {raw}");
+        }
+        // Nor where a fault is from on the machine that built it.
+        assert!(!raw.contains(env!("CARGO_MANIFEST_DIR")) && !raw.contains(".rs"));
+        assert!(raw.contains("panicked in client, line "), "{raw}");
+    }
+
+    #[tokio::test]
+    async fn without_a_receiver_everything_fails_as_before_and_nothing_is_kept() {
+        let dir = TempDir::new().unwrap();
+        fail_in_every_way(&dir, &Faults::off()).await;
+        assert!(!dir.path().join("faults").exists());
+    }
+
+    #[tokio::test]
+    async fn what_is_expected_is_not_reported() {
+        let dir = TempDir::new().unwrap();
+        let receiver = Receiver::start(Mood::Answers).await;
+        let faults = faults_to(&receiver, dir.path());
+
+        // No network at the start; clients that go away mid-request, or send what is none; and
+        // the shutdown, in which TDLib closes.
+        for synced in [Synced::TimedOut { online: false }, Synced::Interrupted] {
+            let mut client = MockClient::default();
+            client.serving.synced = synced;
+            let served = Served::start(client, dir.path().join("tg.sock"), &faults);
+            served.listening().await;
+            for said in [
+                &b"{\"id\":"[..],
+                b"\xff\n",
+                b"no request\n",
+                CHATS.as_bytes(),
+            ] {
+                let mut stream = UnixStream::connect(&served.path).await.unwrap();
+                stream.write_all(said).await.unwrap();
+            }
+            assert_eq!(ask(&served.path, CHATS).await["ok"], true);
+            served.stop().await.unwrap();
+        }
+
+        // Telegram asking for patience, a round after a round; a chat that is gone when it is to
+        // be closed, and one Telegram asks for patience over.
+        for (name, poll) in [
+            (
+                "list.sock",
+                PollMeets::NoList(|| refusal(429, "Too Many Requests: retry after 5")),
+            ),
+            (
+                "gone.sock",
+                PollMeets::NoClose(|| refusal(400, "Chat not found")),
+            ),
+            (
+                "patience.sock",
+                PollMeets::NoClose(|| refusal(429, "Too Many Requests: retry after 5")),
+            ),
+        ] {
+            serve_a_poll(poll, dir.path().join(name), &faults).await;
+        }
+        not_accepted(&ErrorKind::ConnectionAborted.into(), &faults);
+
+        faults.finish(LIMIT).await;
+        assert_eq!(receiver.asked(), 0);
+        assert!(!dir.path().join("faults").exists());
+    }
+
+    #[tokio::test]
+    async fn a_panic_is_reported_as_it_happens_and_serve_goes_on() {
+        let dir = TempDir::new().unwrap();
+        let receiver = Receiver::start(Mood::Answers).await;
+        let faults = faults_to(&receiver, dir.path());
+        let _panics = report_panics_to(&faults).await;
+        let client = MockClient {
+            get_me_panics: Some(MARKED.to_string()),
+            ..polling(PollMeets::Panic(MARKED))
+        };
+        let served = Served::start(client, dir.path().join("tg.sock"), &faults);
+        receiver.until(1).await;
+        assert_eq!(receiver.faults(), [once("reaction-poll.panic", "Panic")]);
+
+        served.listening().await;
+        ask_and_break(&served.path, WHOAMI).await;
+        receiver.until(2).await;
+        assert_eq!(receiver.faults()[1..], [once("connection.panic", "Panic")]);
+        assert_eq!(ask(&served.path, CHATS).await["ok"], true);
+        assert!(!served.task.is_finished());
+        served.stop().await.unwrap();
+        assert_eq!(receiver.asked(), 2, "shutdown reports neither again");
+    }
+
+    #[tokio::test]
+    async fn a_receiver_that_is_down_or_slow_slows_no_request() {
+        for mood in [Mood::Silent, Mood::Full, Mood::Down] {
+            let dir = TempDir::new().unwrap();
+            let receiver = Receiver::start(mood).await;
+            let faults = faults_to(&receiver, dir.path());
+            let mut client = MockClient::default();
+            client.serving.synced = Synced::TimedOut { online: true };
+            let served = Served::start(client, dir.path().join("tg.sock"), &faults);
+            served.listening().await;
+            if mood != Mood::Down {
+                until("the fault is on its way", || receiver.asked() > 0).await;
+            }
+
+            let started = tokio::time::Instant::now();
+            for _ in 0..20 {
+                assert_eq!(ask(&served.path, CHATS).await["ok"], true);
+            }
+            assert!(started.elapsed() < Duration::from_secs(1), "{mood:?}");
+
+            // It is kept, and goes with the next start.
+            served.stop.send(()).unwrap();
+            tokio::time::timeout(LIMIT, served.task)
+                .await
+                .expect("tg serve ends")
+                .unwrap()
+                .unwrap();
+            let answering = Receiver::start(Mood::Answers).await;
+            let next = faults_to(&answering, dir.path());
+            next.finish(LIMIT).await;
+            assert_eq!(answering.faults(), [once("tdlib.sync", "TimedOut")]);
+        }
     }
 }

@@ -89,6 +89,16 @@ impl From<tdlib_rs::types::Error> for TdLibError {
     }
 }
 
+impl From<tdlib_rs::types::Error> for TgError {
+    /// TDLib's error in the sentence [`TgError::TdLib`] gives it, its code kept.
+    fn from(e: tdlib_rs::types::Error) -> Self {
+        Self::TdLibRefused {
+            message: Self::TdLib(e.message.clone()).to_string(),
+            tdlib: e.into(),
+        }
+    }
+}
+
 /// Why a request was refused, as the `code` of its failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {

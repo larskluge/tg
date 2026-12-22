@@ -340,8 +340,8 @@ pub struct TdLibClient {
     receive_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
     /// Saved from start() for deferred wait_for_sync()
     sync_receiver: Option<broadcast::Receiver<tdlib_rs::enums::Update>>,
-    /// Whether ConnectionState::Ready was seen during auth
-    connection_ready: bool,
+    /// How far TDLib's connection had come when start() ended
+    connection: tdlib_rs::enums::ConnectionState,
     /// Reaction changes Telegram has not answered yet: TDLib's own copy
     /// already shows them, so a repeat must not be answered from it.
     reaction_changes: Arc<ReactionChanges>,
@@ -734,43 +734,51 @@ async fn await_send_confirmations<T: Clone>(
     })
 }
 
+/// How the wait for TDLib's sync ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Synced {
+    Done,
+    /// Not within the wait. `online`: TDLib had reached Telegram and was still at it; without a
+    /// network there is nothing to sync with.
+    TimedOut {
+        online: bool,
+    },
+    /// TDLib's updates went by faster than they were read, so the wait could not see its end.
+    Interrupted,
+}
+
 /// Wait for TDLib's connection to reach `ConnectionState::Ready`, indicating
 /// that the server sync (downloading updates received while offline) is complete.
-/// Returns immediately if `connection_ready` is already true.
+/// Returns immediately if `connection`, its state so far, is already that.
 /// Times out after `timeout` duration if Ready never arrives.
 async fn wait_for_connection_sync(
     mut receiver: broadcast::Receiver<tdlib_rs::enums::Update>,
-    connection_ready: bool,
+    mut connection: tdlib_rs::enums::ConnectionState,
     timeout: std::time::Duration,
-) {
+) -> Synced {
     use tdlib_rs::enums::{ConnectionState, Update};
 
-    if connection_ready {
-        return;
-    }
     let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            eprintln!(
-                "Warning: TDLib sync timed out after {}s; results may be stale",
-                timeout.as_secs()
-            );
-            return;
-        }
-        match tokio::time::timeout(remaining, receiver.recv()).await {
-            Ok(Ok(Update::ConnectionState(cs))) => {
-                if matches!(cs.state, ConnectionState::Ready) {
-                    return;
-                }
-            }
+    while connection != ConnectionState::Ready {
+        match tokio::time::timeout_at(deadline, receiver.recv()).await {
+            Ok(Ok(Update::ConnectionState(cs))) => connection = cs.state,
             Ok(Ok(_)) => {}
-            Ok(Err(_)) | Err(_) => {
+            Ok(Err(_)) => {
                 eprintln!("Warning: TDLib sync interrupted; results may be stale");
-                return;
+                return Synced::Interrupted;
+            }
+            Err(_) => {
+                eprintln!(
+                    "Warning: TDLib sync timed out after {}s; results may be stale",
+                    timeout.as_secs()
+                );
+                return Synced::TimedOut {
+                    online: connection == ConnectionState::Updating,
+                };
             }
         }
     }
+    Synced::Done
 }
 
 impl TdLibClient {
@@ -1027,7 +1035,7 @@ impl TdLibClient {
             shutdown: Arc::new(AtomicBool::new(false)),
             receive_handle: Arc::new(Mutex::new(None)),
             sync_receiver: None,
-            connection_ready: false,
+            connection: tdlib_rs::enums::ConnectionState::WaitingForNetwork,
             reaction_changes: Arc::new(ReactionChanges::default()),
         })
     }
@@ -1104,7 +1112,7 @@ impl TdLibClient {
             client_id,
         )
         .await
-        .map_err(|e| TgError::TdLib(e.message))
+        .map_err(TgError::from)
     }
 
     async fn ensure_tdlib_parameters(&self, client_id: i32) -> Result<()> {
@@ -1180,15 +1188,15 @@ impl TdLibClient {
         let _ = tdlib_rs::functions::get_option("version".to_string(), client_id).await;
 
         // Wait for authentication to complete
-        let mut connection_ready = false;
+        let mut connection = ConnectionState::WaitingForNetwork;
         loop {
             match receiver.recv().await {
                 Ok(update) => {
                     // Track connection state updates that arrive during auth
                     if let Update::ConnectionState(ref cs) = update
-                        && matches!(cs.state, ConnectionState::Ready)
+                        && connection != ConnectionState::Ready
                     {
-                        connection_ready = true;
+                        connection = cs.state.clone();
                     }
                     if let Update::AuthorizationState(state) = update {
                         match state.authorization_state {
@@ -1226,7 +1234,7 @@ impl TdLibClient {
 
         // Save state for optional wait_for_sync() call
         self.sync_receiver = Some(receiver);
-        self.connection_ready = connection_ready;
+        self.connection = connection;
 
         Ok(())
     }
@@ -1238,17 +1246,17 @@ impl TdLibClient {
     /// hasn't processed the incoming updates yet.
     ///
     /// Only needed before commands that require a fully synced cache (e.g. --since-utc).
-    pub async fn wait_for_sync(&mut self) {
+    pub async fn wait_for_sync(&mut self) -> Synced {
         let receiver = match self.sync_receiver.take() {
             Some(r) => r,
-            None => return,
+            None => return Synced::Done,
         };
         wait_for_connection_sync(
             receiver,
-            self.connection_ready,
+            self.connection.clone(),
             tokio::time::Duration::from_secs(SYNC_TIMEOUT_SECS),
         )
-        .await;
+        .await
     }
 
     async fn get_client_id(&self) -> Result<i32> {
@@ -1643,7 +1651,7 @@ impl reaction_poll::PollSource for TdLibClient {
         let client_id = self.get_client_id().await?;
         tdlib_rs::functions::close_chat(chat_id, client_id)
             .await
-            .map_err(|e| TgError::TdLib(e.message))
+            .map_err(TgError::from)
     }
 }
 
@@ -4967,6 +4975,142 @@ pub mod mock {
         pub users: Vec<UserProfile>,
         /// When set, `get_user` is refused with this as TDLib's error.
         pub user_refusal: Option<TdLibError>,
+        /// When set, `get_me` panics with this.
+        pub get_me_panics: Option<String>,
+        /// What `tg serve` meets while it runs on this client.
+        pub serving: Serving,
+    }
+
+    /// What `tg serve` meets in TDLib as it starts, polls and ends.
+    pub struct Serving {
+        /// TDLib's updates. As TDLib does, the client's end sends `Closed`.
+        pub updates: broadcast::Sender<tdlib_rs::enums::Update>,
+        /// When set, TDLib does not start.
+        pub start_error: Option<fn() -> TgError>,
+        pub synced: Synced,
+        pub poll: PollMeets,
+        /// How often the chats were listed, the one chat opened and its messages viewed.
+        pub listed: Arc<std::sync::atomic::AtomicUsize>,
+        pub opened: Arc<std::sync::atomic::AtomicUsize>,
+        pub viewed: std::sync::atomic::AtomicI64,
+    }
+
+    /// What the reaction poll meets. All but the first three have one chat, due at once.
+    #[derive(Clone, Copy)]
+    pub enum PollMeets {
+        NoChat,
+        /// The poll panics with this.
+        Panic(&'static str),
+        /// The chats cannot be listed.
+        NoList(fn() -> TgError),
+        /// Polling the chat lowers its unread messages: TDLib marked one read.
+        ARead,
+        /// The chat's state cannot be read once it was opened.
+        NoState(fn() -> TgError),
+        /// The chat never closes.
+        NoClose(fn() -> TgError),
+    }
+
+    impl Default for Serving {
+        fn default() -> Self {
+            Self {
+                updates: broadcast::channel(16).0,
+                start_error: None,
+                synced: Synced::Done,
+                poll: PollMeets::NoChat,
+                listed: Arc::default(),
+                opened: Arc::default(),
+                viewed: 0.into(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl crate::commands::serve::ServedClient for MockClient {
+        async fn start(&mut self) -> Result<()> {
+            self.serving.start_error.map_or(Ok(()), |e| Err(e()))
+        }
+
+        async fn wait_for_sync(&mut self) -> Synced {
+            self.serving.synced
+        }
+
+        fn updates(&self) -> broadcast::Sender<tdlib_rs::enums::Update> {
+            self.serving.updates.clone()
+        }
+
+        async fn shutdown(&mut self) {
+            use tdlib_rs::enums::{AuthorizationState, Update};
+            let _ = self.serving.updates.send(Update::AuthorizationState(
+                tdlib_rs::types::UpdateAuthorizationState {
+                    authorization_state: AuthorizationState::Closed,
+                },
+            ));
+        }
+    }
+
+    #[async_trait]
+    impl reaction_poll::PollSource for MockClient {
+        async fn poll_chat_ids(&self) -> Result<Vec<i64>> {
+            self.serving.listed.fetch_add(1, Ordering::SeqCst);
+            match self.serving.poll {
+                PollMeets::NoChat => Ok(vec![]),
+                PollMeets::Panic(message) => panic!("{message}"),
+                PollMeets::NoList(e) => Err(e()),
+                _ => Ok(vec![-1_001_234_500_777]),
+            }
+        }
+
+        async fn poll_chat_state(&self, _chat_id: i64) -> Result<reaction_poll::ChatState> {
+            let opened = self.serving.opened.load(Ordering::SeqCst) > 0;
+            if let PollMeets::NoState(e) = self.serving.poll
+                && opened
+            {
+                return Err(e());
+            }
+            Ok(reaction_poll::ChatState {
+                is_group: true,
+                reactions_allowed: true,
+                last_message_date: Some(chrono::Utc::now().timestamp()),
+                read: reaction_poll::ReadState {
+                    unread_messages: 3 - self.serving.viewed.load(Ordering::SeqCst),
+                    ..Default::default()
+                },
+            })
+        }
+
+        async fn local_recent_messages(
+            &self,
+            _chat_id: i64,
+            since: i64,
+            _limit: usize,
+        ) -> Result<Vec<reaction_poll::RecentMessage>> {
+            Ok(vec![reaction_poll::RecentMessage {
+                id: 7 << 20,
+                date: since + 1,
+                has_reactions: false,
+                is_live_location: false,
+            }])
+        }
+
+        async fn poll_open_chat(&self, _chat_id: i64) -> Result<()> {
+            self.serving.opened.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn report_viewed(&self, _chat_id: i64, _message_ids: &[i64]) -> Result<()> {
+            if matches!(self.serving.poll, PollMeets::ARead) {
+                self.serving.viewed.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+
+        async fn poll_close_chat(&self, _chat_id: i64) -> Result<()> {
+            match self.serving.poll {
+                PollMeets::NoClose(e) => Err(e()),
+                _ => Ok(()),
+            }
+        }
     }
 
     /// What the mock lists for `scope`: Main's rows as given, or both lists'
@@ -5172,6 +5316,8 @@ pub mod mock {
                 get_message_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 users: vec![],
                 user_refusal: None,
+                get_me_panics: None,
+                serving: Serving::default(),
                 messages: vec![
                     MessageInfo {
                         id: 1,
@@ -5688,6 +5834,9 @@ pub mod mock {
         }
 
         async fn get_me(&self) -> Result<crate::output::UserInfo> {
+            if let Some(message) = &self.get_me_panics {
+                panic!("{message}");
+            }
             Ok(crate::output::UserInfo {
                 id: 42,
                 first_name: "John".to_string(),
@@ -8594,7 +8743,9 @@ mod tests {
     async fn wait_for_sync_returns_immediately_when_already_ready() {
         let (tx, rx) = broadcast::channel::<tdlib_rs::enums::Update>(16);
         let start = tokio::time::Instant::now();
-        wait_for_connection_sync(rx, true, Duration::from_secs(5)).await;
+        let ready = tdlib_rs::enums::ConnectionState::Ready;
+        let synced = wait_for_connection_sync(rx, ready, Duration::from_secs(5)).await;
+        assert_eq!(synced, Synced::Done);
         let elapsed = start.elapsed();
         assert!(
             elapsed < Duration::from_millis(100),
@@ -8619,7 +8770,9 @@ mod tests {
         });
 
         let start = tokio::time::Instant::now();
-        wait_for_connection_sync(rx, false, Duration::from_secs(5)).await;
+        let connecting = ConnectionState::Connecting;
+        let synced = wait_for_connection_sync(rx, connecting, Duration::from_secs(5)).await;
+        assert_eq!(synced, Synced::Done);
         let elapsed = start.elapsed();
         assert!(
             elapsed < Duration::from_secs(1),
@@ -8645,7 +8798,9 @@ mod tests {
 
         let timeout = Duration::from_millis(200);
         let start = tokio::time::Instant::now();
-        wait_for_connection_sync(rx, false, timeout).await;
+        let connecting = tdlib_rs::enums::ConnectionState::Connecting;
+        let synced = wait_for_connection_sync(rx, connecting, timeout).await;
+        assert_eq!(synced, Synced::TimedOut { online: true });
         let elapsed = start.elapsed();
         assert!(
             elapsed >= timeout,
@@ -8655,6 +8810,29 @@ mod tests {
             elapsed < timeout + Duration::from_millis(200),
             "should not wait much longer than timeout, took {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_sync_without_a_network_times_out_offline() {
+        use tdlib_rs::enums::{ConnectionState, Update};
+        // Never reached Telegram, and reached it and lost it again.
+        for seen in [
+            vec![],
+            vec![ConnectionState::Updating, ConnectionState::Connecting],
+        ] {
+            let (tx, rx) = broadcast::channel::<Update>(16);
+            for state in seen {
+                tx.send(Update::ConnectionState(
+                    tdlib_rs::types::UpdateConnectionState { state },
+                ))
+                .unwrap();
+            }
+            let waited = Duration::from_millis(50);
+            assert_eq!(
+                wait_for_connection_sync(rx, ConnectionState::WaitingForNetwork, waited).await,
+                Synced::TimedOut { online: false }
+            );
+        }
     }
 
     /// Replicates the auth-wait recv loop pattern from start() to test

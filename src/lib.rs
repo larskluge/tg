@@ -5,6 +5,7 @@ pub mod client;
 pub mod commands;
 pub mod credentials;
 pub mod error;
+pub mod faults;
 pub mod marks;
 pub mod media;
 pub mod output;
