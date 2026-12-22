@@ -317,8 +317,8 @@ async fn report_tdlib_closing(
 
 /// Accept connections on both sockets until `stop` resolves, each served on a
 /// task of its own with the [`serve::Access`] of the socket it came in on.
-/// Returns the connections' tasks, for the caller to drain; the listeners are
-/// dropped on return, so nothing more is accepted.
+/// Returns the tasks of the connections still open, for the caller to drain;
+/// the listeners are dropped on return, so nothing more is accepted.
 async fn accept_until<C: TelegramClient + 'static>(
     listener: UnixListener,
     read_listener: Option<UnixListener>,
@@ -333,6 +333,9 @@ async fn accept_until<C: TelegramClient + 'static>(
         let (accepted, access) = tokio::select! {
             res = listener.accept() => (res, serve::Access::Full),
             res = accept_on(read_listener.as_ref()) => (res, serve::Access::Read),
+            // A finished task keeps its memory until it is joined. How it ended needs no
+            // reading: the hook in `faults.rs` has already reported a panic.
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
             _ = &mut stop => return tasks,
         };
         match accepted {
@@ -1237,6 +1240,103 @@ mod tests {
             UnixStream::connect(&read).await.is_err(),
             "the read listener is gone"
         );
+    }
+
+    /// `accept_until` on one socket at `path`, for the test itself to poll, and what stops it.
+    fn accepting(
+        path: &Path,
+        client: &Arc<Mutex<MockClient>>,
+    ) -> (
+        impl Future<Output = JoinSet<()>>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (subscriptions, _, _) = subscriptions();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let accepting = accept_until(
+            UnixListener::bind(path).unwrap(),
+            None,
+            client.clone(),
+            subscriptions,
+            Faults::off(),
+            async {
+                let _ = stopped.await;
+            },
+        );
+        (accepting, stop)
+    }
+
+    /// Send one request and nothing after it, so that its connection ends once it is answered.
+    async fn ask_last(path: &Path, line: &str) -> UnixStream {
+        let mut stream = UnixStream::connect(path).await.unwrap();
+        stream.write_all(line.as_bytes()).await.unwrap();
+        stream.write_all(b"\n").await.unwrap();
+        stream.shutdown().await.unwrap();
+        stream
+    }
+
+    /// Read the answer to [`ask_last`], up to the end of the connection.
+    async fn answered(mut stream: UnixStream) {
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.contains(r#""ok":true"#), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn no_finished_connection_is_kept_while_it_accepts() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("tg.sock");
+        let client = Arc::new(Mutex::new(MockClient::default()));
+        let (accepting, stop) = accepting(&path, &client);
+        tokio::pin!(accepting);
+
+        let connections = async {
+            for _ in 0..20 {
+                answered(ask_last(&path, CHATS).await).await;
+            }
+        };
+        tokio::select! {
+            _ = &mut accepting => panic!("it stopped accepting"),
+            served = tokio::time::timeout(LIMIT, connections) => served.expect("all are served"),
+        }
+        assert_eq!(
+            Arc::strong_count(&client),
+            2,
+            "every task has finished: only the test and accept_until hold the client"
+        );
+        // Polled once more, it has met the end of the last one too.
+        tokio::select! {
+            biased;
+            _ = &mut accepting => panic!("it stopped accepting"),
+            () = std::future::ready(()) => {}
+        }
+
+        stop.send(()).unwrap();
+        assert_eq!(accepting.await.len(), 0, "finished tasks were kept");
+    }
+
+    #[tokio::test]
+    async fn a_connection_in_flight_at_stop_is_left_to_drain() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("tg.sock");
+        let client = Arc::new(Mutex::new(MockClient::default()));
+        let (accepting, stop) = accepting(&path, &client);
+        tokio::pin!(accepting);
+
+        // Its request waits for the client when accepting stops.
+        let held = client.lock().await;
+        let stream = ask_last(&path, CHATS).await;
+        tokio::select! {
+            _ = &mut accepting => panic!("it stopped accepting"),
+            () = until("it is accepted", || Arc::strong_count(&client) == 3) => {}
+        }
+        stop.send(()).unwrap();
+        let mut tasks = accepting.await;
+        assert_eq!(tasks.len(), 1);
+
+        drop(held);
+        let drained = tokio::time::timeout(LIMIT, tasks.join_next()).await;
+        drained.expect("it finishes").unwrap().unwrap();
+        answered(stream).await;
     }
 
     /// What must never be in a fault, in every error and panic the paths below meet: a message's
