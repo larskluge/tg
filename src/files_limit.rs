@@ -2,7 +2,7 @@
 //!
 //! TDLib keeps a copy of every file it downloads under `files/` in the data directory and by itself
 //! removes none, so a server that downloads for others grows without end. Its own storage
-//! optimizer is the bound: once a day (the first time a minute or two after it is turned on) it
+//! optimizer is the bound: once a day (the first time 1 to 17 minutes after it is turned on) it
 //! removes the files used longest ago until the rest fit. A file removed is downloaded again when
 //! it is next asked for. Read from TDLib's source at `11e254af` (1.8.61:
 //! `td/telegram/StorageManager.cpp`, `td/telegram/files/FileGcParameters.cpp`, `FileGcWorker.cpp`).

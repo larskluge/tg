@@ -208,8 +208,8 @@ copy, and TDLib keeps its own under `files/`, which nothing removed: on the serv
 on TDLib's own storage optimizer. What it relies on, read from TDLib's source at `11e254af` (its
 header names the files):
 
-- **Once a day, by size alone.** The first run is one to two minutes after the option is set, the
-  next a day after the last. `storage_max_files_size` is in KiB. The age limit, 23 hours by TDLib's
+- **Once a day, by size alone.** The first run is 1 to 17 minutes after the option is set
+  (`GC_DELAY`, `GC_RAND_DELAY`), the next a day after the last. `storage_max_files_size` is in KiB. The age limit, 23 hours by TDLib's
   default, is set out of reach, so a file goes only when the rest do not fit.
 - **What it never removes:** a file written within the last hour (`storage_immunity_delay`), so a
   download is not taken from under its caller, and stickers, profile photos, thumbnails and
