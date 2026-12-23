@@ -9,6 +9,7 @@ use tokio::sync::{Mutex, broadcast};
 
 use crate::credentials::tg_data_dir;
 use crate::error::{Result, TdLibError, TgError};
+use crate::files_limit;
 use crate::marks;
 use crate::media::{MediaFile, Presentation};
 use crate::output::{
@@ -1257,6 +1258,15 @@ impl TdLibClient {
             tokio::time::Duration::from_secs(SYNC_TIMEOUT_SECS),
         )
         .await
+    }
+
+    /// Tell TDLib how much of what it downloads to keep ([`files_limit`]); `None`: everything.
+    pub async fn limit_files(&self, max_mib: Option<u32>) -> Result<()> {
+        let client_id = self.get_client_id().await?;
+        for (name, value) in files_limit::options(max_mib) {
+            tdlib_rs::functions::set_option(name.to_string(), Some(value), client_id).await?;
+        }
+        Ok(())
     }
 
     async fn get_client_id(&self) -> Result<i32> {
@@ -4993,6 +5003,10 @@ pub mod mock {
         pub listed: Arc<std::sync::atomic::AtomicUsize>,
         pub opened: Arc<std::sync::atomic::AtomicUsize>,
         pub viewed: std::sync::atomic::AtomicI64,
+        /// Each limit on TDLib's files it was given.
+        pub files_limits: Arc<std::sync::Mutex<Vec<Option<u32>>>>,
+        /// When set, TDLib refuses the limit.
+        pub limit_error: Option<fn() -> TgError>,
         /// How often it was shut down.
         pub shutdowns: Arc<std::sync::atomic::AtomicUsize>,
     }
@@ -5023,6 +5037,8 @@ pub mod mock {
                 listed: Arc::default(),
                 opened: Arc::default(),
                 viewed: 0.into(),
+                files_limits: Arc::default(),
+                limit_error: None,
                 shutdowns: Arc::default(),
             }
         }
@@ -5032,6 +5048,11 @@ pub mod mock {
     impl crate::commands::serve::ServedClient for MockClient {
         async fn start(&mut self) -> Result<()> {
             self.serving.start_error.map_or(Ok(()), |e| Err(e()))
+        }
+
+        async fn limit_files(&self, max_mib: Option<u32>) -> Result<()> {
+            self.serving.files_limits.lock().unwrap().push(max_mib);
+            self.serving.limit_error.map_or(Ok(()), |e| Err(e()))
         }
 
         async fn wait_for_sync(&mut self) -> Synced {

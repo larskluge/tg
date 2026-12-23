@@ -24,6 +24,7 @@ GitHub issues moved here as `tg-gh<N>`, keeping their numbers). Storage, the Dol
   `credentials.json`)
 - `faults.rs` - `tg serve`'s own faults, sent to `TG_FAULTS_URL`: `Fault`, every one there is,
   its site, kind and words, and `Faults`, which counts, keeps and sends them
+- `files_limit.rs` - `TG_FILES_MAX_MIB`: how much of what it downloads TDLib keeps in `tg serve`
 - `error.rs` - Custom error types using thiserror; use `TgError` variants and `Result<T>` alias
 - `client.rs` - TDLib client wrapper with `TelegramClient` trait for mocking
 - `media.rs` - `send`'s attachments: the `SendFile` wire mirror, the validated `MediaFile` with its

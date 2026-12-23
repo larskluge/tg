@@ -19,6 +19,7 @@ use crate::client::{Synced, TdLibClient, TelegramClient};
 use crate::credentials::tg_data_dir;
 use crate::error::{Result, TgError};
 use crate::faults::{self, Fault, Faults, Task, in_task};
+use crate::files_limit;
 use crate::reaction_poll::{self, PollSource};
 use crate::serve::{self, RequestEnvelope, ResponseEnvelope, StreamEvent};
 
@@ -57,6 +58,7 @@ impl Subscriptions {
 #[async_trait]
 pub trait ServedClient: TelegramClient + PollSource + 'static {
     async fn start(&mut self) -> Result<()>;
+    async fn limit_files(&self, max_mib: Option<u32>) -> Result<()>;
     async fn wait_for_sync(&mut self) -> Synced;
     fn updates(&self) -> broadcast::Sender<Update>;
     async fn shutdown(&mut self);
@@ -66,6 +68,9 @@ pub trait ServedClient: TelegramClient + PollSource + 'static {
 impl ServedClient for TdLibClient {
     async fn start(&mut self) -> Result<()> {
         TdLibClient::start(self).await
+    }
+    async fn limit_files(&self, max_mib: Option<u32>) -> Result<()> {
+        TdLibClient::limit_files(self, max_mib).await
     }
     async fn wait_for_sync(&mut self) -> Synced {
         TdLibClient::wait_for_sync(self).await
@@ -78,12 +83,14 @@ impl ServedClient for TdLibClient {
     }
 }
 
-/// Where `tg serve` listens, and whether it polls.
+/// Where `tg serve` listens, whether it polls, and how much TDLib keeps of what it downloads.
 struct Setup {
     path: PathBuf,
     read_path: Option<PathBuf>,
     /// The poll's timing; `None`: it is off.
     poll: Option<reaction_poll::Timing>,
+    /// The most TDLib keeps of what it downloads, in MiB; `None`: everything.
+    files_max_mib: Option<u32>,
 }
 
 /// Run the long-lived serve loop until SIGTERM/SIGINT or unrecoverable error.
@@ -111,6 +118,7 @@ pub async fn run(client: TdLibClient) -> Result<()> {
         path,
         read_path,
         poll,
+        files_max_mib: files_limit::setting(std::env::var_os(files_limit::ENV).as_deref())?,
     };
 
     let faults = Faults::from_env(
@@ -150,6 +158,7 @@ async fn serve_until<C: ServedClient, S: Future<Output = ()>>(
         path,
         read_path,
         poll,
+        files_max_mib,
     } = setup;
 
     prepare_sockets(&path, read_path.as_deref())
@@ -158,7 +167,15 @@ async fn serve_until<C: ServedClient, S: Future<Output = ()>>(
 
     // Attached before TDLib starts, so nothing it says of itself is missed.
     let tdlib = faults.is_on().then(|| client.updates().subscribe());
-    let started = start_and_bind(&mut client, &path, read_path.as_deref(), stop, faults).await;
+    let started = start_and_bind(
+        &mut client,
+        &path,
+        read_path.as_deref(),
+        files_max_mib,
+        stop,
+        faults,
+    )
+    .await;
     let ((listener, read_listener), stop) = match started {
         Ok(started) => started,
         Err(e) => {
@@ -255,6 +272,7 @@ async fn start_and_bind<C: ServedClient, S>(
     client: &mut C,
     path: &Path,
     read_path: Option<&Path>,
+    files_max_mib: Option<u32>,
     stop: impl FnOnce() -> Result<S>,
     faults: &Faults,
 ) -> Result<(Listeners, S)> {
@@ -268,6 +286,11 @@ async fn start_and_bind<C: ServedClient, S>(
         Synced::TimedOut { online: true } => faults.report(Fault::TdlibNotSynced),
         // Without a network there is nothing to sync with.
         Synced::Done | Synced::TimedOut { online: false } | Synced::Interrupted => {}
+    }
+    // Messages go on without it: the files only grow, as they do with no limit.
+    if let Err(e) = client.limit_files(files_max_mib).await {
+        eprintln!("tg serve: TDLib did not take the limit on its files: {e}");
+        faults.report(Fault::FilesNotLimited((&e).into()));
     }
 
     let listeners = bind_sockets(path, read_path)
@@ -1384,6 +1407,7 @@ mod tests {
                     pace: Duration::ZERO,
                     ..Default::default()
                 }),
+                files_max_mib: Some(1024),
             };
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
             let reporting = faults.clone();
@@ -1465,6 +1489,7 @@ mod tests {
                 path: path.to_path_buf(),
                 read_path: Some(read_path.to_path_buf()),
                 poll: None,
+                files_max_mib: None,
             };
             let served = tokio::time::timeout(LIMIT, serve_until(client, setup, stop, &faults));
             let error = served.await.expect("tg serve ends").unwrap_err();
@@ -1479,6 +1504,32 @@ mod tests {
 
     fn never_stops() -> Result<std::future::Pending<()>> {
         Ok(std::future::pending())
+    }
+
+    /// Serve on `client` until it listens, stop it, and give back what it reported.
+    async fn served(client: MockClient) -> Vec<(String, String, u64)> {
+        let dir = TempDir::new().unwrap();
+        let receiver = Receiver::start(Mood::Answers).await;
+        let faults = faults_to(&receiver, dir.path());
+        let served = Served::start(client, dir.path().join("tg.sock"), &faults);
+        served.listening().await;
+        served.stop().await.unwrap();
+        receiver.faults()
+    }
+
+    #[tokio::test]
+    async fn tdlib_is_given_the_limit_on_its_files_once_before_anything_is_served() {
+        let client = MockClient::default();
+        let limits = client.serving.files_limits.clone();
+        assert_eq!(served(client).await, []);
+        assert_eq!(*limits.lock().unwrap(), [Some(1024)]);
+    }
+
+    #[tokio::test]
+    async fn a_limit_tdlib_refuses_is_reported_and_messages_go_on() {
+        let mut client = MockClient::default();
+        client.serving.limit_error = Some(marked_refusal);
+        assert_eq!(served(client).await, [once("tdlib.files", "TdLib.400")]);
     }
 
     #[tokio::test]

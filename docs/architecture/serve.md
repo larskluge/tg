@@ -173,6 +173,7 @@ answer are in the README; `src/faults.rs` is all of it. What the code relies on:
 | `socket.prepare`, `socket.bind`, `socket.accept` | the error's | a socket that could not be made ready, bound or accepted on |
 | `tdlib.start` | the error's | TDLib did not reach a signed-in session |
 | `tdlib.sync` | `TimedOut` | TDLib had reached Telegram and did not finish its sync within the wait |
+| `tdlib.files` | the error's | TDLib did not take the limit on the files it keeps (`TG_FILES_MAX_MIB`); it serves on |
 | `tdlib.close` | `LoggedOut`, `Closed` | TDLib closed while `tg serve` was running; every request fails from then on |
 | `tdlib.reclaim` | `StillHeld` | a task still held the client at shutdown, so TDLib was not closed |
 
@@ -200,6 +201,22 @@ answer are in the README; `src/faults.rs` is all of it. What the code relies on:
 - **Tests** send to a stand-in that holds each document to the protocol's rules (`faults::stand_in`),
   and those rules agree with the protocol's own cases where `MEDIC_HOME` says they are checked out.
   Never provoke a fault on a running server: it would be reported.
+
+**What TDLib keeps of its files (`TG_FILES_MAX_MIB`, since 0.27.0):** `download` hands the caller a
+copy, and TDLib keeps its own under `files/`, which nothing removed: on the server 8.6 GiB by
+2026-12, all but four small files of it byte for byte in Mycelium too. `src/files_limit.rs` turns
+on TDLib's own storage optimizer. What it relies on, read from TDLib's source at `11e254af` (its
+header names the files):
+
+- **Once a day, by size alone.** The first run is one to two minutes after the option is set, the
+  next a day after the last. `storage_max_files_size` is in KiB. The age limit, 23 hours by TDLib's
+  default, is set out of reach, so a file goes only when the rest do not fit.
+- **What it never removes:** a file written within the last hour (`storage_immunity_delay`), so a
+  download is not taken from under its caller, and stickers, profile photos, thumbnails and
+  wallpapers.
+- **The options stay in TDLib's database**, so `tg serve` says "off" too when the variable is unset;
+  left unsaid, an earlier limit would stay on.
+- **A refusal is a fault, not an end**: Telegram does not go down over a cache.
 
 **Serve request strictness:** `SendRequest`, its nested `media::SendFile`, `ReactRequest`,
 `DeleteChatRequest`, `ReportChatRequest`, `BlockRequest` and `LeaveChatRequest` — the requests that

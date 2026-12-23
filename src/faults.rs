@@ -67,6 +67,8 @@ pub enum Fault {
     TdlibNotStarted(Cause),
     /// TDLib had reached Telegram and did not finish its sync in time.
     TdlibNotSynced,
+    /// TDLib did not take the limit on the files it keeps.
+    FilesNotLimited(Cause),
     /// TDLib closed while `tg serve` was running.
     TdlibClosed { logged_out: bool },
     /// The client was still held when `tg serve` ended, so TDLib was not closed.
@@ -86,6 +88,7 @@ impl Fault {
             Self::SocketNotAccepted(_) => "socket.accept",
             Self::TdlibNotStarted(_) => "tdlib.start",
             Self::TdlibNotSynced => "tdlib.sync",
+            Self::FilesNotLimited(_) => "tdlib.files",
             Self::TdlibClosed { .. } => "tdlib.close",
             Self::ClientNotReclaimed => "tdlib.reclaim",
             Self::Panicked(Task::ReactionPoll, _) => "reaction-poll.panic",
@@ -104,7 +107,8 @@ impl Fault {
             | Self::SocketUnprepared(cause)
             | Self::SocketUnbound(cause)
             | Self::SocketNotAccepted(cause)
-            | Self::TdlibNotStarted(cause) => cause.kind(),
+            | Self::TdlibNotStarted(cause)
+            | Self::FilesNotLimited(cause) => cause.kind(),
             Self::TdlibNotSynced => "TimedOut".to_string(),
             Self::TdlibClosed { logged_out: true } => "LoggedOut".to_string(),
             Self::TdlibClosed { logged_out: false } => "Closed".to_string(),
@@ -151,6 +155,11 @@ impl Fault {
                 "TDLib had reached Telegram and did not finish its sync within the wait at tg \
                  serve's start, so the first answers may be stale.",
                 None,
+            ),
+            Self::FilesNotLimited(cause) => (
+                "TDLib did not take the limit on the files it keeps, so they grow until tg serve \
+                 restarts and it does.",
+                Some(cause),
             ),
             Self::TdlibClosed { logged_out: true } => (
                 "TDLib logged out and closed while tg serve was running: the session was ended. \
@@ -1050,6 +1059,7 @@ mod tests {
             Fault::SocketNotAccepted(full),
             Fault::TdlibNotStarted(Cause::Tg("AuthFailed")),
             Fault::TdlibNotSynced,
+            Fault::FilesNotLimited(refused),
             Fault::TdlibClosed { logged_out: true },
             Fault::TdlibClosed { logged_out: false },
             Fault::ClientNotReclaimed,
@@ -1071,6 +1081,7 @@ mod tests {
                 | Fault::SocketNotAccepted(_)
                 | Fault::TdlibNotStarted(_)
                 | Fault::TdlibNotSynced
+                | Fault::FilesNotLimited(_)
                 | Fault::TdlibClosed { .. }
                 | Fault::ClientNotReclaimed
                 | Fault::Panicked(Task::ReactionPoll | Task::Connection | Task::Other, _) => {}
@@ -1144,6 +1155,7 @@ mod tests {
             "Fault::SocketNotAccepted",
             "Fault::TdlibNotStarted",
             "Fault::TdlibNotSynced",
+            "Fault::FilesNotLimited",
             "Fault::TdlibClosed",
             "Fault::ClientNotReclaimed",
             "Task::ReactionPoll",

@@ -249,6 +249,12 @@ nothing. A reader that must never write to a chat is given only this one, in a d
 own, so it cannot reach the full socket: Mycelium on the server. Unset or empty, there is none; the
 same path as the full socket refuses to start.
 
+`TG_FILES_MAX_MIB=1024` (since 0.27.0) bounds what TDLib keeps of the files it downloads (`files/` in
+the data directory), in MiB: once a day it removes the ones used longest ago until the rest fit. A
+file removed is downloaded again when it is next asked for; one TDLib got within the hour is never
+removed. Unset or empty, which is the default, TDLib keeps every file; anything but a whole number
+above zero refuses to start.
+
 `TG_FAULTS_URL=http://…` (since 0.26.0) sends the server's own failures there: each one that nobody
 asked for (the reaction poll stopping, a panic, a socket that cannot be bound, TDLib not starting or
 closing by itself) as a JSON document in a `POST`, with no message, name, phone number, chat id or path in it.
