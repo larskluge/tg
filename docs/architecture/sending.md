@@ -58,10 +58,10 @@ caller that omits the key entirely still gets a plain send, and "absent means pl
 contract. Pinned by `send_request_accepts_explicit_null_parse_mode`.
 
 **Attachments (`args.files`, since 0.5.0):** 1-10 local files sent as ONE message, `args.message`
-being the caption. Validated in `send::handle` BEFORE the recipient ladder — same ordering and
+being the caption. Validated in `send::begin` BEFORE the recipient ladder — same ordering and
 reason as `parse_mode`, plus one of its own: TDLib uploads a file *after* the send returns, so a
 path it cannot read would otherwise surface as a failed send on a message the caller was already
-told about. Three facts worth not re-deriving:
+told about. Facts worth not re-deriving:
 
 - **No TDLib `Input*` type carries a filename or a MIME type.** The recipient sees the local
   path's BASENAME, so the caller must materialise each file under the name it should arrive as;
@@ -74,14 +74,49 @@ told about. Three facts worth not re-deriving:
 - **The media path's confirmation semantics are NOT the text path's**, and that is the point.
   `sendMessage` with a local file returns a *pending* message id and uploads afterwards; the text
   path's "timeout returns Ok with the temporary local id" would report a delivery that may never
-  happen, and a caller that records that id has already filed the send as done. So
-  `send_media_message` waits (`MEDIA_SEND_TIMEOUT_SECS` = 300 — it bounds an upload, not a round
-  trip) for `MessageSendSucceeded` on EVERY element, and an expired deadline is an ERROR, never an
-  Ok carrying a temporary id. `await_send_confirmations` is the seam that holds this, and it treats
-  a `broadcast` `Lagged` as "keep waiting": the text send loop conflates `Lagged` with a closed
-  channel, which would fail a send whose confirmation is still in the buffer — do not copy that
-  loop into a new path. The text path's own semantics are deliberately unchanged; other callers
-  depend on them.
+  happen, and a caller that records that id has already filed the send as done. So a media send
+  waits for `MessageSendSucceeded` on EVERY element, and a wait that ends without them is an ERROR,
+  never an Ok carrying a temporary id. `MediaSend::confirmed` is the seam that holds this. The text
+  path's own semantics are deliberately unchanged; other callers depend on them.
+- **The size limit of a file is `tg`'s, a photo's is TDLib's.** TDLib refuses a photo over 10 MiB
+  and an empty file by themselves before it queues anything (`check_full_local_location` in
+  `FileLoaderUtils.cpp`), an album's included. Of any other file it takes 4,000 MiB, Premium's
+  limit, and finds out by uploading that Telegram takes half of that from this account; hence
+  `media::MAX_FILE_BYTES`, 2,097,152,000.
+
+**Waiting for an upload (since 0.28.0), `media_send.rs`:** `send_media_message` hands the files to
+TDLib and returns a `MediaSend`, which holds no client; `MediaSend::confirmed` waits. `tg serve`
+does the first under its client lock and the second without it ([serve.md](serve.md)); a send in
+the CLI's own process does both in a row (`send::handle`).
+
+- **How long:** `BUDGET_BASE_SECS` (300) plus a second for every `UPLOAD_FLOOR_BYTES_PER_SEC`
+  (500,000) of all the files together, rounded up, from the moment TDLib has taken them. Postmaster
+  waits by the same formula plus a margin: change the two together.
+- **No outcome is missed, or taken from another send.** `SendOutcomes::note` sees each update in
+  TDLib's receive loop and gives every waiting send a copy of every outcome, on a queue of its own
+  that starts before the files are handed over; each picks out its own by the temporary ids TDLib
+  gave it. The queues drop nothing, unlike the broadcast channel (`UPDATE_CHANNEL_CAPACITY`), which
+  a burst of updates can run past within the hour a wait may last.
+- **What ends it early** is `tg serve` stopping or TDLib closing: what has no outcome by then is
+  `unconfirmed`, as when the time runs out.
+
+What TDLib does meanwhile, read from its source at `11e254af` (1.8.61), not measured, since that
+takes a real send:
+
+- **It makes no copy of the file.** `FileUploader` opens the path it was given and reads it part by
+  part (512 KiB at most, 4 MiB in flight); nothing of it goes into `files_directory`, and tg itself
+  never reads it. A document is read twice, first whole for its SHA-256 (`FileHashUploader`:
+  Telegram may have the file already), then to upload it. So the file must stay where it is until
+  the send is answered.
+- **A message whose wait has ended is still TDLib's.** It is in TDLib's own log and goes on
+  uploading; after a restart it is uploaded anew if the file is still at its path, and fails
+  otherwise. Nobody is told either way, which is why the answer is `unconfirmed`, never `failed`.
+- **Media of one chat arrives in the order it was handed over** (`yet_unsent_media_queues_`), and a
+  text is not held up behind it, as in Telegram's own apps.
+- **Uploads share one window, first come, first served** (`ResourceManager::Mode::Baseline`): while
+  a large file uploads, one handed over after it, in whatever chat, barely moves, and its own time
+  runs. A small file behind a 1 GB one can end `unconfirmed` and arrive later. So a caller sends one
+  request with files at a time, and texts beside it.
 
 **A partial album is REPORTABLE, not an error (since 0.6.0):** `send_message_album` queues N
 INDEPENDENT TDLib messages, each confirmed by its own `updateMessageSendSucceeded` /
@@ -91,14 +126,14 @@ confirmed are in the recipient's chat and nothing takes them back. Collapsing th
 — the recipient got the delivered photos twice, which is the at-most-once guarantee broken by the
 one path where it cannot be repaired. Four facts hold the fix together:
 
-- **`await_send_confirmations` no longer returns on the first `MessageSendFailed`.** The other
+- **`MediaSend::confirmed` does not return on the first `MessageSendFailed`.** The other
   elements are still uploading and that update says nothing about them, so the loop keeps waiting
-  until every element is resolved or the deadline expires, then reports the whole picture. Pinned
+  until every element is resolved or the wait ends, then reports the whole picture. Pinned
   by `media_wait_keeps_waiting_after_the_first_failure` — reintroducing the early return fails five
   tests.
 - **Three per-element states, not two**, because the actions they call for are opposite:
   `delivered` (`{index, message_id}`) must NEVER be resent, `failed` (`{index, error}`) is the only
-  class safe to resend, and `unconfirmed` (bare indices — deadline expired or channel closed) is
+  class safe to resend, and `unconfirmed` (bare indices — the wait ended first) is
   neither: TDLib is still uploading, so a blind retry there is a possible duplicate rather than a
   repair. `summarise` projects the loop's `ElementState`s into `MediaElements`, the three lists are
   disjoint, and together they cover every element of the request — which is what makes "not in
@@ -111,7 +146,7 @@ one path where it cannot be repaired. Four facts hold the fix together:
   the message text, which says `ALREADY DELIVERED, do not resend: files[0] ('a.jpg') as message 900`
   BEFORE it says what failed — both come from the one `states` slice, so they cannot disagree. Every
   path that has already handed an element to TDLib fails this way, including the two album
-  half-acceptances (`partly_queued_states`: what TDLib queued is `unconfirmed`, what it refused is
+  half-acceptances (`partly_queued_error`: what TDLib queued is `unconfirmed`, what it refused is
   `failed`). A failure that reached Telegram with NOTHING queued stays a bare `ok:false`, so the
   presence of `result` keeps meaning "this is what it nonetheless did".
 - **The result field is additive and absent for a text send.** `serve_client::send_request`

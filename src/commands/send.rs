@@ -6,6 +6,7 @@ use crate::cli::SendArgs;
 use crate::client::TelegramClient;
 use crate::error::{Result, TgError};
 use crate::media::{MediaFile, SendFile, validate_files};
+use crate::media_send::MediaSend;
 use crate::output::SendResult;
 use crate::parse_mode::ParseMode;
 use crate::resolve::Recipient;
@@ -36,12 +37,12 @@ pub struct SendRequest {
     pub group: Option<String>,
     /// `HTML` or `MarkdownV2`; absent means plain text. Kept as a string so this
     /// struct stays a transparent wire mirror and the error text stays ours —
-    /// validation happens in [`handle`].
+    /// validation happens in [`begin`].
     #[serde(default)]
     pub parse_mode: Option<String>,
     /// 1-10 local files to send as one message, with `message` as the caption.
     /// Absent is a text-only send and is byte-identical to the pre-`files`
-    /// contract; an empty array is refused. Validated in [`handle`].
+    /// contract; an empty array is refused. Validated in [`begin`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<SendFile>>,
     /// The TDLib id of a message in the DESTINATION chat to send this one as a
@@ -172,7 +173,7 @@ async fn check_reply<C: TelegramClient>(
 
 /// Send 1-10 validated files as one message, `caption` being the message's
 /// caption. Kept separate from [`send_message`] so the text path's call into
-/// the client is unchanged.
+/// the client is unchanged, and answers once TDLib has taken the files.
 pub async fn send_media<C: TelegramClient>(
     client: &C,
     target: SendTarget,
@@ -180,7 +181,7 @@ pub async fn send_media<C: TelegramClient>(
     parse_mode: Option<ParseMode>,
     files: &[MediaFile],
     reply_to: Option<i64>,
-) -> Result<SendResult> {
+) -> Result<MediaSend> {
     let chat_id = resolve_chat_id(client, target).await?;
     check_reply(client, chat_id, reply_to).await?;
 
@@ -192,7 +193,7 @@ pub async fn send_media<C: TelegramClient>(
 /// Plan a bot (`--as`) send: validate the request and say which recipient form
 /// was asked for, doing no I/O at all.
 ///
-/// Bot sends go out over the HTTP Bot API and never reach [`handle`], so this is
+/// Bot sends go out over the HTTP Bot API and never reach [`begin`], so this is
 /// the bot path's copy of the same invariant: a malformed request must never
 /// cost a round trip. It matters more here than on the socket, because
 /// `resolve::resolve_recipient` cold-starts TDLib, performs a Telegram lookup
@@ -225,7 +226,25 @@ pub fn plan_bot_send(args: &SendArgs) -> Result<(Recipient, Option<ParseMode>)> 
     Ok((recipient, parse_mode))
 }
 
+/// What a send comes to where it needs the client no more.
+pub enum Sending {
+    /// A text's: its wait is over.
+    Done(SendResult),
+    /// Files': TDLib is uploading them.
+    Uploading(MediaSend),
+}
+
+/// A whole send, for a process with a client of its own. `tg serve` calls
+/// [`begin`], so that an upload is waited for without its client.
 pub async fn handle<C: TelegramClient>(client: &C, req: SendRequest) -> Result<SendResult> {
+    match begin(client, req).await? {
+        Sending::Done(result) => Ok(result),
+        Sending::Uploading(send) => send.confirmed(std::future::pending()).await,
+    }
+}
+
+/// Validate a send and hand it to TDLib.
+pub async fn begin<C: TelegramClient>(client: &C, req: SendRequest) -> Result<Sending> {
     // Validate the request shape before the target ladder: that ladder issues
     // TDLib contact and public-chat searches, and a malformed request must never
     // cost a round trip. This ordering is also what lets a probe against a live
@@ -271,9 +290,13 @@ pub async fn handle<C: TelegramClient>(client: &C, req: SendRequest) -> Result<S
     };
 
     if files.is_empty() {
-        send_message(client, target, &req.message, parse_mode, reply_to).await
+        send_message(client, target, &req.message, parse_mode, reply_to)
+            .await
+            .map(Sending::Done)
     } else {
-        send_media(client, target, &req.message, parse_mode, &files, reply_to).await
+        send_media(client, target, &req.message, parse_mode, &files, reply_to)
+            .await
+            .map(Sending::Uploading)
     }
 }
 

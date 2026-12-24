@@ -17,7 +17,8 @@ are a contract with Mycelium's Telegram consumer (its spec:
   after the ack can be missed.
 - **Shutdown ends subscriptions first**, through a `watch` switch. A subscription never ends on
   its own, so without it every live subscriber held the drain for its full 5 s, on top of
-  TDLib's close. Measured locally with one subscriber: `tg serve` stops in 2.1 s.
+  TDLib's close. Measured locally with one subscriber: `tg serve` stops in 2.1 s. An upload in
+  flight adds up to 3 s (**Uploads**, below).
 - **A start that fails closes TDLib too.** What can fail once TDLib was asked to start is in
   `start_and_bind`, and `serve_until` shuts the client down on any error of it: a process that exits
   with its client open may crash in TDLib's teardown ([build-and-test.md](../build-and-test.md)).
@@ -26,8 +27,9 @@ are a contract with Mycelium's Telegram consumer (its spec:
   for exactly that reason. A peer that vanishes without a close is found by the heartbeat write.
 - **The channel is lossy by design.** `UPDATE_CHANNEL_CAPACITY` (1024) bounds how far a
   subscriber may fall behind; past it tokio drops updates for that receiver alone, the sender
-  never blocks, and the subscriber gets `lagged`. The short-lived receivers (auth, send
-  confirmations) share the same channel and gain from the larger capacity.
+  never blocks, and the subscriber gets `lagged`. The short-lived receivers (auth, a text's
+  confirmation) share the same channel and gain from the larger capacity; a send with files has a
+  queue of its own (`SendOutcomes`, [sending.md](sending.md)).
 - **Loading chats rings every chat once.** The first `chats`/`groups`/`unread` request of a
   serve session makes TDLib announce each loaded chat's last message: ~405
   `chat_last_message` frames from one `tg chats --limit 2` on 2026-09-30, and none from the
@@ -45,6 +47,19 @@ are a contract with Mycelium's Telegram consumer (its spec:
   in every case. `serve_client::stdin_closed` reads stdin on a plain, never-joined thread:
   tokio's `stdin()` cannot be cancelled and would hold the runtime's shutdown — and so the exit
   after `tg serve closed the stream` — until stdin closed.
+
+**Uploads (a `send` with `files`, since 0.28.0):** a file of 2 GB may upload for more than an hour,
+and nothing else waits for it. How the wait itself works is in [sending.md](sending.md).
+
+- **The client lock is held for the hand-over alone.** `serve::dispatch` answers a request, or
+  returns `Dispatched::Uploading` once TDLib has the files; `handle_connection` lets go of the lock
+  and then waits for the response. Pinned by
+  `other_requests_are_answered_while_uploads_are_waited_for`. The connection itself answers in
+  order, so its next request waits.
+- **A stop answers every upload**, since a caller that loses its connection has no record of what
+  was queued and would send all of it again. From the shutdown switch on, an upload has
+  `UPLOAD_GRACE_SECS` (3) for its confirmation, inside the drain's 5 s, and is then answered as
+  `unconfirmed`; one handed over after the switch is answered so at once.
 
 **Users' profiles (`user_profile` and `user`, since 0.24.0):** for Mycelium, which keeps each
 Telegram account's usernames, phone number and own name, fresh by events rather than by asking

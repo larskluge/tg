@@ -128,17 +128,18 @@ If `TG_SERVE_SOCKET` is set to the empty string (`TG_SERVE_SOCKET=`), CLI client
 
 **Per-connection:**
 
-- Read NDJSON requests until EOF. For each request, take the TDLib mutex, dispatch the handler, release the mutex, write the response line, flush.
+- Read NDJSON requests until EOF. For each request, take the TDLib mutex, dispatch the handler, release the mutex, write the response line, flush. A `send` with `files` (since 0.28.0) releases the mutex once TDLib has taken the files, and its response follows when Telegram has confirmed them.
 - A `subscribe` request is answered by the connection loop itself, never by the dispatcher and without the mutex, and the rest of the connection is an event stream (see [Event frames](#event-frames-subscribe-since-0110)).
 
 **Shutdown:**
 
 - SIGTERM / SIGINT: stop accepting new connections, end every subscription, finish any in-flight requests, call `client.shutdown().await`, unlink the socket, exit `0`.
+- A `send` whose files are still uploading 3 s after the signal is answered `ok: false` with those files `unconfirmed` (since 0.28.0).
 - Existing connections may be dropped abruptly if shutdown signals arrive during their requests; clients reading those responses get an EOF on the socket and surface a connection error.
 
 ### Concurrency
 
-The server accepts many connections concurrently but serialises TDLib calls through a single `tokio::sync::Mutex<TdLibClient>`. This matches TDLib's single-writer assumption and the current CLI semantics. A slow `download` blocks other requests until it completes; callers tear down + retry (or wait) — see [Out of Scope](#out-of-scope-v1). Subscriptions are the exception: they read the update channel, not the client, so they never wait on the mutex.
+The server accepts many connections concurrently but serialises TDLib calls through a single `tokio::sync::Mutex<TdLibClient>`. This matches TDLib's single-writer assumption and the current CLI semantics. A slow `download` blocks other requests until it completes; callers tear down + retry (or wait) — see [Out of Scope](#out-of-scope-v1). Subscriptions are the exception: they read the update channel, not the client, so they never wait on the mutex. So is the upload of a `send` with `files` (since 0.28.0): the mutex is held while TDLib takes the files, not while it uploads them.
 
 ## Client-Side Routing
 

@@ -1028,9 +1028,9 @@ pub struct MediaElements {
     /// Every element Telegram reported as failed, ascending by index.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<FailedElement>,
-    /// The indices whose outcome never arrived — the deadline expired, or the
-    /// update channel closed first. Bare indices because there is nothing else
-    /// to say about them: no id, and no error either.
+    /// The indices whose outcome had not arrived when the wait for it ended:
+    /// its time ran out, `tg` was stopped, or TDLib closed. Bare indices because
+    /// there is nothing else to say about them: no id, and no error either.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unconfirmed: Vec<usize>,
 }

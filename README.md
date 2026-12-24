@@ -271,7 +271,7 @@ The receiver answers `202` with `{"results": ["filed"]}`, one result per documen
 or `invalid: <field>: <why>`. Anything else, and tg keeps them (at most 50 kinds, in `faults/` in its
 data directory) for its next report or start.
 
-The socket is created with `0600` permissions. Concurrent connections are accepted, but TDLib calls are serialised internally — slow commands (e.g. `download`) block the channel until they complete.
+The socket is created with `0600` permissions. Concurrent connections are accepted, but TDLib calls are serialised internally — slow commands (e.g. `download`) block the channel until they complete. The upload of a `send` with files does not (since 0.28.0): it holds up its own connection alone, and other connections are answered meanwhile, other sends included.
 
 **Operational notes:**
 
@@ -362,17 +362,32 @@ Refused in-band, with nothing sent, before any Telegram lookup:
 - `"photo"` and `"file"` mixed in one request — TDLib groups only same-typed contents, so there is
   no single message to send; split it into two
 - a relative path, a missing file, a directory, or a file the daemon cannot open
+- a file over 2,097,152,000 bytes, the most Telegram takes from an account without Premium (since
+  0.28.0)
 - a `width`/`height` on a `"file"` entry, or a negative dimension
 - a `"voice"` entry beside any other file, or any `width`/`height` on one (even `0`)
 - a `"voice"` entry without `duration` or `waveform`, a `duration` under 1, a `waveform` of other
   than 64 levels or with a level outside 0-100 (named by its index); a `duration` or `waveform`
   on another kind
 
+A `"photo"` over 10 MiB (10,485,760 bytes) and an empty file are refused with nothing sent too, by
+TDLib and in its words, once the chat is found.
+
 **Confirmation differs from a text send, deliberately.** A local file is uploaded *after* the send
-call returns, so `send` with `files` waits up to **300s** for Telegram to confirm every element and
-answers `ok: false` if it does not — it never returns a temporary message id as a success. A text
+call returns, so `send` with `files` waits for Telegram to confirm every element and answers
+`ok: false` if it does not — it never returns a temporary message id as a success. A text
 send's 10s behaviour is unchanged (it still answers `ok: true` with the local id on timeout). On
 success, `result.message_id` is the real id of the first element, the one carrying the caption.
+
+**It waits by size (since 0.28.0): 300 s, plus 1 s for every 500,000 bytes, begun ones included, of
+all the request's files together**, from the moment TDLib has taken them. 1 GB is 2,300 s, the largest
+file 4,495 s. A caller's own deadline is that plus a margin for what comes before it: the
+wait for a slow request on another connection, finding the recipient, checking `reply_to` (10 s at
+most). A caller that gives up first learns nothing of the outcome. The next request on the *same*
+connection is read once the upload is answered, so send what should not wait on another one.
+Texts, that is: have **one** request with files under way at a time. Telegram takes the uploads of
+two in the order they were handed over, whatever their chats, so a small file sent beside a large
+one waits behind it while its own time runs, and can end `unconfirmed` though it arrives later.
 
 ##### Per-element outcomes (since 0.6.0)
 
@@ -385,7 +400,7 @@ success and on failure alike, under `result.elements`:
 |---|---|---|
 | `delivered` | `[{"index": N, "message_id": M}]`, ascending by index — Telegram confirmed these | record them; **never resend** |
 | `failed` | `[{"index": N, "error": "..."}]` — Telegram reported these as failed | nothing was delivered, so these and only these are safe to resend |
-| `unconfirmed` | `[N, ...]` — bare indices whose outcome never arrived | TDLib may still be uploading; **do not resend blindly**, check the chat |
+| `unconfirmed` | `[N, ...]` — bare indices whose outcome had not arrived when the wait ended | TDLib may still be uploading; **do not resend blindly**, check the chat |
 
 `index` is the element's position in the request's `files` array. The three lists are disjoint and
 together cover every element of the request, so "not in `delivered`" is a complete answer to what
@@ -419,13 +434,15 @@ The failure `result` has **no `message_id`**: there is no single id for a send t
 complete, and inventing one would report a delivery Telegram never confirmed. Read
 `result.elements`.
 
-An expired 300s deadline produces the same shape with `unconfirmed` in place of `failed` — the
-elements Telegram confirmed are still reported, and the rest are still uploading rather than
-known-lost:
+A wait that ends before Telegram has answered for every element produces the same shape with
+`unconfirmed` in place of `failed` — the elements Telegram confirmed are still reported, and the rest
+are still uploading rather than known-lost. It ends when its time runs out (`after 304s`, here for
+2 MB), when `tg serve` is stopped (`when tg was stopped`, 3 s after the signal at the latest, since
+0.28.0) or when TDLib closes (`when TDLib closed`):
 
 ```json
 {"id": "1", "ok": false,
- "error": "send: 1 of 2 file(s) were still uploading after 300s; ALREADY DELIVERED, do not resend: files[0] ('a.jpg') as message 900; still unconfirmed and may yet be delivered — check the chat before resending: files[1] ('b.jpg')",
+ "error": "send: 1 of 2 file(s) were still uploading after 304s; ALREADY DELIVERED, do not resend: files[0] ('a.jpg') as message 900; still unconfirmed and may yet be delivered — check the chat before resending: files[1] ('b.jpg')",
  "result": {
    "chat_id": 42,
    "elements": {"delivered": [{"index": 0, "message_id": 900}], "unconfirmed": [1]}
@@ -473,8 +490,8 @@ any send:
   and the 64 values are packed 5 bits each into a little-endian bit stream, the first level in the
   lowest bits of the first byte — 40 bytes, the layout Telegram's apps write and read — and handed
   to TDLib in base64, as its JSON carries every `bytes` field.
-- **The answer is any media send's**: confirmed by Telegram within 300s or `ok: false`, with
-  `result.elements` for the one element.
+- **The answer is any media send's**: confirmed by Telegram in the time its size gives it or
+  `ok: false`, with `result.elements` for the one element.
 - A message listing reads it back as a voice note: `content_type: "voice"`, its text `[Voice: 0:42]`
   (or `[Voice: <caption>]`), and `content` of kind `voice` with `duration_seconds` as sent.
 - A daemon older than 0.18.0 refuses it loudly, having sent nothing: "unknown field

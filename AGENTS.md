@@ -30,6 +30,8 @@ GitHub issues moved here as `tg-gh<N>`, keeping their numbers). Storage, the Dol
 - `media.rs` - `send`'s attachments: the `SendFile` wire mirror, the validated `MediaFile` with its
   `Presentation` (a photo's dimensions, a voice note's length and waveform, nothing for a
   document), the one validator both go through, and the voice note's 5-bit waveform packing
+- `media_send.rs` - What a media send comes to once TDLib has the files: `MediaSend`, the wait for
+  Telegram's confirmations without a client, how long it lasts, and the per-file record
 - `marks.rs` - A message's formatting as `marks`: TDLib's entities turned into the five kinds a
   reader draws, at UTF-8 byte offsets of the `text` tg writes
 - `parse_mode.rs` - `ParseMode`, the formatting mode `tg send` carries on the CLI, the socket and
@@ -87,8 +89,9 @@ and `~/.local/share/tg` on Linux), including `credentials.json`
 - **Entity offsets come from TDLib**: always `parse_text_entities`, never hand-rolled UTF-16
   offsets; under `HTML`, escape `&`, `<` and `>` unconditionally
   ([sending.md](docs/architecture/sending.md)).
-- **A media send waits for Telegram**: an expired deadline is an error, never an Ok with a
-  temporary id, and a partial album answers per element (what is `delivered` is never resent). The
+- **A media send waits for Telegram, without the client lock**: an expired deadline is an error,
+  never an Ok with a temporary id, and a partial album answers per element (what is `delivered` is
+  never resent). Its budget grows with the files' size, and Postmaster waits by the same formula. The
   text path's semantics stay as they are: other callers depend on them
   ([sending.md](docs/architecture/sending.md)).
 - **The requests that change a chat are strict**: `SendRequest`, `media::SendFile`, `ReactRequest`,

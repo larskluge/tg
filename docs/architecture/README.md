@@ -17,8 +17,8 @@ moves to another TDLib.
 - [messages.md](messages.md): a message's `text` and its caption, its `marks`, a shared
   contact's usernames, a poll's options and new votes, a message's album, and `reply_to`.
 - [sending.md](sending.md): TDLib's HTML and MarkdownV2 parse modes, an explicit `null`,
-  attachments, a partial album, one file, and a voice note.
-- [serve.md](serve.md): subscriptions (`subscribe`, `tg stream`), users' profiles
+  attachments, waiting for an upload, a partial album, one file, and a voice note.
+- [serve.md](serve.md): subscriptions (`subscribe`, `tg stream`), uploads, users' profiles
   (`user_profile`, `user`), the read socket, reporting, blocking and leaving (`report_chat`,
   `block`, `leave_chat`), its own faults (`TG_FAULTS_URL`), what TDLib keeps of its files
   (`TG_FILES_MAX_MIB`), and serve request strictness.

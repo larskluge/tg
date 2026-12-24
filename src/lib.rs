@@ -9,6 +9,7 @@ pub mod faults;
 pub mod files_limit;
 pub mod marks;
 pub mod media;
+pub mod media_send;
 pub mod output;
 pub mod parse_mode;
 pub mod reaction_changes;

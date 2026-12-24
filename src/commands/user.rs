@@ -138,6 +138,8 @@ mod tests {
                 args: json!({"user_id": OLGA}),
             },
         )
+        .await
+        .response(std::future::pending())
         .await;
         assert!(res.ok, "{res:?}");
         assert_eq!(
@@ -159,6 +161,8 @@ mod tests {
                 args: json!({"user_id": 555_000_999}),
             },
         )
+        .await
+        .response(std::future::pending())
         .await;
         assert!(!res.ok);
         assert_eq!(res.id, json!("v"));

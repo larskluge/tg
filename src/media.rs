@@ -21,6 +21,14 @@ use crate::error::{Result, TgError};
 /// TDLib albums carry 2-10 contents; a single file is sent as one message.
 pub const MAX_FILES: usize = 10;
 
+/// The largest file Telegram takes from an account without Premium: 4000 parts
+/// of 512 KiB (`MAX_PART_COUNT` and `MAX_PART_SIZE` in TDLib's
+/// `td/telegram/files/PartsManager.h`, 1.8.61). TDLib itself takes twice that,
+/// Premium's limit, and learns only while it uploads that Telegram does not. A
+/// photo's 10 MiB need no check here: TDLib refuses a larger one by its size
+/// before it queues anything.
+pub const MAX_FILE_BYTES: u64 = 4000 * (512 << 10);
+
 /// A voice note's waveform as the caller passes it: this many levels, oldest
 /// first, each `0..=`[`WAVEFORM_MAX`].
 pub const WAVEFORM_LEVELS: usize = 64;
@@ -169,10 +177,13 @@ pub fn pack_waveform(levels: &[u8]) -> Vec<u8> {
 }
 
 /// A validated attachment: an existing, readable, absolute path plus the
-/// presentation the caller asked for.
+/// presentation the caller asked for. TDLib reads the file from there itself,
+/// part by part as it uploads: tg never holds its bytes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MediaFile {
     pub path: PathBuf,
+    /// In bytes, as it was when the request was checked.
+    pub size: u64,
     pub presentation: Presentation,
 }
 
@@ -249,8 +260,10 @@ pub fn validate_files(files: Option<&[SendFile]>) -> Result<Vec<MediaFile>> {
         .zip(presentations)
         .enumerate()
         .map(|(i, (file, presentation))| {
+            let (path, size) = validate_path(i, &file.path)?;
             Ok(MediaFile {
-                path: validate_path(i, &file.path)?,
+                path,
+                size,
                 presentation,
             })
         })
@@ -376,12 +389,13 @@ fn voice_note(i: usize, file: &SendFile) -> Result<VoiceNote> {
     Ok(VoiceNote { duration, levels })
 }
 
-/// Require an absolute path that exists as a regular file and opens for
-/// reading. TDLib uploads the file asynchronously *after* the send call
-/// returns, so a path it cannot read surfaces as a failed send minutes later
-/// on a message the caller was already told about — checking here is what
-/// turns that into an in-band refusal with nothing sent.
-fn validate_path(i: usize, raw: &str) -> Result<PathBuf> {
+/// Require an absolute path that exists as a regular file, is no larger than
+/// [`MAX_FILE_BYTES`] and opens for reading; answers with it and its size.
+/// TDLib uploads the file asynchronously *after* the send call returns, so a
+/// path it cannot read, or a size Telegram does not take, surfaces as a failed
+/// send minutes later — checking here is what turns that into an in-band
+/// refusal with nothing sent.
+fn validate_path(i: usize, raw: &str) -> Result<(PathBuf, u64)> {
     let path = Path::new(raw);
     if !path.is_absolute() {
         return Err(TgError::Other(format!(
@@ -396,12 +410,18 @@ fn validate_path(i: usize, raw: &str) -> Result<PathBuf> {
             "send: files[{i}].path '{raw}' is not a regular file"
         )));
     }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(TgError::Other(format!(
+            "send: files[{i}].path '{raw}' is {} bytes; Telegram takes files up to {MAX_FILE_BYTES} bytes (2.1 GB)",
+            meta.len()
+        )));
+    }
     // `metadata` follows the link and says nothing about permissions; opening
     // is the only check that answers "can TDLib read these bytes".
     std::fs::File::open(path)
         .map_err(|e| TgError::Other(format!("send: files[{i}].path '{raw}' is unreadable: {e}")))?;
 
-    Ok(path.to_path_buf())
+    Ok((path.to_path_buf(), meta.len()))
 }
 
 #[cfg(test)]
@@ -880,9 +900,34 @@ mod tests {
     }
 
     #[test]
+    fn a_file_larger_than_telegram_takes_is_refused_and_the_largest_is_not() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("film.mov");
+        // Sparse: it has the size and takes no room.
+        let file = std::fs::File::create(&path).unwrap();
+        let raw = path.to_string_lossy();
+
+        file.set_len(MAX_FILE_BYTES).unwrap();
+        let files = validate_files(Some(&[entry(&raw, None)])).unwrap();
+        assert_eq!(files[0].size, 2_097_152_000);
+
+        file.set_len(MAX_FILE_BYTES + 1).unwrap();
+        let err = validate_files(Some(&[entry(&raw, None)]))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            format!(
+                "send: files[0].path '{raw}' is 2097152001 bytes; Telegram takes files up to 2097152000 bytes (2.1 GB)"
+            )
+        );
+    }
+
+    #[test]
     fn display_name_is_the_basename() {
         let file = MediaFile {
             path: PathBuf::from("/outbox/item/0/Q3 report.pdf"),
+            size: 5,
             presentation: Presentation::File,
         };
         assert_eq!(file.display_name(), "Q3 report.pdf");

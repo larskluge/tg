@@ -522,7 +522,7 @@ async fn run_command(
 
         Command::Send(args) => {
             // --as bot sends are handled before run_command, so this is always user send.
-            // The target ladder and parse-mode validation live in `send::handle`,
+            // The target ladder and parse-mode validation live in `send::begin`,
             // shared with the socket path so the two cannot diverge.
             client.start().await?;
             let result = send::handle(client, send::SendRequest::from(args)).await?;

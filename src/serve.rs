@@ -10,12 +10,14 @@ use serde::{Deserialize, Serialize};
 use tdlib_rs::enums::Update;
 
 use crate::client::TelegramClient;
+use crate::commands::send::Sending;
 use crate::commands::{
     block, chats, delete_chat, download, groups, leave_chat, mark_read, mark_unread, message,
     messages, react, report_chat, search, send, sync, unread, user, whoami,
 };
 use crate::credentials::tg_data_dir;
 use crate::error::{Result, TdLibError, TgError};
+use crate::media_send::MediaSend;
 use crate::user_profile::UserProfile;
 
 /// Resolve the Unix socket path for `tg serve`.
@@ -295,6 +297,36 @@ impl StreamEvent {
     }
 }
 
+/// What a request comes to where it needs the client no more.
+pub enum Dispatched {
+    Answered(ResponseEnvelope),
+    /// A `send` whose files TDLib is uploading, for up to more than an hour.
+    Uploading {
+        id: serde_json::Value,
+        send: MediaSend,
+    },
+}
+
+impl Dispatched {
+    /// The response, once there is one. When `stop` resolves an upload is
+    /// waited for no longer, and answered as not confirmed.
+    pub async fn response(self, stop: impl Future<Output = ()>) -> ResponseEnvelope {
+        match self {
+            Self::Answered(response) => response,
+            Self::Uploading { id, send } => {
+                respond(id, send.confirmed(stop).await.and_then(to_value))
+            }
+        }
+    }
+}
+
+fn respond(id: serde_json::Value, result: Result<serde_json::Value>) -> ResponseEnvelope {
+    match result {
+        Ok(value) => ResponseEnvelope::ok(id, value),
+        Err(e) => error_response(id, e),
+    }
+}
+
 /// Turn a handler error into a response, attaching the structured record when
 /// the error carries one.
 fn error_response(id: serde_json::Value, e: TgError) -> ResponseEnvelope {
@@ -322,9 +354,10 @@ fn error_response(id: serde_json::Value, e: TgError) -> ResponseEnvelope {
     }
 }
 
-/// Dispatch a single request against a TelegramClient. Always returns a
-/// response (errors are reported in-band).
-pub async fn dispatch<C: TelegramClient>(client: &C, env: RequestEnvelope) -> ResponseEnvelope {
+/// Dispatch a single request against a TelegramClient, for as long as it needs
+/// one: what is left of a send with files is [`Dispatched::response`]'s. Always
+/// comes to a response (errors are reported in-band).
+pub async fn dispatch<C: TelegramClient>(client: &C, env: RequestEnvelope) -> Dispatched {
     let id = env.id.clone();
     let result: Result<serde_json::Value> = match env.cmd.as_str() {
         "whoami" => execute(env.args, |r| whoami::handle(client, r)).await,
@@ -335,7 +368,11 @@ pub async fn dispatch<C: TelegramClient>(client: &C, env: RequestEnvelope) -> Re
         "messages" => execute(env.args, |r| messages::handle(client, r)).await,
         "message" => execute(env.args, |r| message::handle(client, r)).await,
         "user" => execute(env.args, |r| user::handle(client, r)).await,
-        "send" => execute(env.args, |r| send::handle(client, r)).await,
+        "send" => match begin_send(client, env.args).await {
+            Ok(Sending::Uploading(send)) => return Dispatched::Uploading { id, send },
+            Ok(Sending::Done(result)) => to_value(result),
+            Err(e) => Err(e),
+        },
         "react" => execute(env.args, |r| react::handle(client, r)).await,
         "download" => execute(env.args, |r| download::handle(client, r)).await,
         "mark_read" => execute(env.args, |r| mark_read::handle(client, r)).await,
@@ -356,10 +393,11 @@ pub async fn dispatch<C: TelegramClient>(client: &C, env: RequestEnvelope) -> Re
         other => Err(TgError::Other(format!("unknown command: {other}"))),
     };
 
-    match result {
-        Ok(v) => ResponseEnvelope::ok(id, v),
-        Err(e) => error_response(id, e),
-    }
+    Dispatched::Answered(respond(id, result))
+}
+
+async fn begin_send<C: TelegramClient>(client: &C, args: serde_json::Value) -> Result<Sending> {
+    send::begin(client, request(args)?).await
 }
 
 async fn execute<R, T, Fut>(
@@ -371,6 +409,10 @@ where
     T: serde::Serialize,
     Fut: std::future::Future<Output = Result<T>>,
 {
+    to_value(handler(request(args)?).await?)
+}
+
+fn request<R: serde::de::DeserializeOwned>(args: serde_json::Value) -> Result<R> {
     // Treat `null` and missing `args` as an empty object so commands whose
     // fields all have `#[serde(default)]` can be invoked with no args while
     // commands with required fields still error if those are missing.
@@ -379,10 +421,11 @@ where
     } else {
         args
     };
-    let req: R =
-        serde_json::from_value(args).map_err(|e| TgError::Other(format!("invalid args: {e}")))?;
-    let result = handler(req).await?;
-    serde_json::to_value(&result).map_err(|e| TgError::Other(format!("serialization error: {e}")))
+    serde_json::from_value(args).map_err(|e| TgError::Other(format!("invalid args: {e}")))
+}
+
+fn to_value<T: serde::Serialize>(result: T) -> Result<serde_json::Value> {
+    serde_json::to_value(result).map_err(|e| TgError::Other(format!("serialization error: {e}")))
 }
 
 #[cfg(test)]
@@ -392,6 +435,12 @@ mod tests {
     use crate::user_profile::fixtures::tdlib_user;
     use serde_json::json;
     use tdlib_rs::enums::Update;
+
+    /// [`super::dispatch`] to its response.
+    async fn dispatch<C: TelegramClient>(client: &C, env: RequestEnvelope) -> ResponseEnvelope {
+        let dispatched = super::dispatch(client, env).await;
+        dispatched.response(std::future::pending()).await
+    }
 
     fn req(id: &str, cmd: &str, args: serde_json::Value) -> RequestEnvelope {
         RequestEnvelope {
@@ -545,6 +594,77 @@ mod tests {
         // The id a caller records for the send is the first element's, the one
         // carrying the caption.
         assert_eq!(r["message_id"], r["elements"]["delivered"][0]["message_id"]);
+    }
+
+    /// A request to send two small files as one message.
+    fn two_files(dir: &tempfile::TempDir) -> RequestEnvelope {
+        let files: Vec<serde_json::Value> = ["a.pdf", "b.pdf"]
+            .iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, b"bytes").unwrap();
+                json!({"path": path.to_string_lossy()})
+            })
+            .collect();
+        req(
+            "m",
+            "send",
+            json!({"message": "two files", "id": 42, "files": files}),
+        )
+    }
+
+    /// Dispatch [`two_files`] on a client that has let go of it, TDLib then
+    /// announcing `updates`, and answer it as it goes on the wire.
+    async fn answer_to_two_files(updates: &[Update]) -> serde_json::Value {
+        let dir = tempfile::TempDir::new().unwrap();
+        let client = MockClient {
+            uploads_wait: true,
+            ..MockClient::default()
+        };
+        let outcomes = client.send_outcomes.clone();
+        let dispatched = super::dispatch(&client, two_files(&dir)).await;
+        drop(client);
+        for update in updates {
+            outcomes.note(update);
+        }
+        let response = dispatched.response(std::future::pending()).await;
+        serde_json::to_value(response).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_media_send_answers_delivered_failed_or_unknown_per_file() {
+        use crate::media_send::fixtures::{delivered, failed};
+
+        assert_eq!(
+            answer_to_two_files(&[delivered(1, 900, 42), delivered(2, 901, 42)]).await,
+            json!({"id": "m", "ok": true, "result": {
+                "message_id": 900,
+                "chat_id": 42,
+                "elements": {"delivered": [
+                    {"index": 0, "message_id": 900},
+                    {"index": 1, "message_id": 901},
+                ]},
+            }})
+        );
+        assert_eq!(
+            answer_to_two_files(&[delivered(1, 900, 42), failed(2, 42, "FILE_PARTS_INVALID")])
+                .await,
+            json!({"id": "m", "ok": false,
+                "error": "send: 1 of 2 file(s) were not delivered; ALREADY DELIVERED, do not resend: files[0] ('a.pdf') as message 900; not delivered, safe to resend: files[1] ('b.pdf'): FILE_PARTS_INVALID",
+                "result": {"chat_id": 42, "elements": {
+                    "delivered": [{"index": 0, "message_id": 900}],
+                    "failed": [{"index": 1, "error": "FILE_PARTS_INVALID"}],
+                }},
+            })
+        );
+        // The time for it ran out: 300 s, and one more for these few bytes.
+        assert_eq!(
+            answer_to_two_files(&[]).await,
+            json!({"id": "m", "ok": false,
+                "error": "send: 2 of 2 file(s) were still uploading after 301s; still unconfirmed and may yet be delivered — check the chat before resending: files[0] ('a.pdf'), files[1] ('b.pdf')",
+                "result": {"chat_id": 42, "elements": {"unconfirmed": [0, 1]}},
+            })
+        );
     }
 
     #[tokio::test]

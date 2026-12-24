@@ -27,6 +27,12 @@ use crate::serve::{self, RequestEnvelope, ResponseEnvelope, StreamEvent};
 /// listener stops accepting new connections.
 const SHUTDOWN_DRAIN_SECS: u64 = 5;
 
+/// How long into that drain a media send is still waited for: a file that is
+/// all but there gets its confirmation, and an upload that is not is answered
+/// as not confirmed while its connection still can be.
+const UPLOAD_GRACE_SECS: u64 = 3;
+const _: () = assert!(UPLOAD_GRACE_SECS < SHUTDOWN_DRAIN_SECS);
+
 /// Maximum time to wait for the reaction poll to end once the drain is over.
 const POLLER_STOP_SECS: u64 = 2;
 
@@ -35,9 +41,10 @@ const POLLER_STOP_SECS: u64 = 2;
 /// malicious or buggy client from OOM-ing the long-lived daemon.
 const MAX_REQUEST_LINE_BYTES: usize = 1_048_576; // 1 MiB
 
-/// What a connection needs to serve `subscribe`, besides the client it must
-/// not touch: the channel TDLib's updates are broadcast on, and the switch that
-/// ends every subscription at shutdown.
+/// What a connection needs besides the client, for what it does without it: the
+/// channel TDLib's updates are broadcast on, which `subscribe` serves, and the
+/// switch that ends every subscription, and every wait for an upload, at
+/// shutdown.
 ///
 /// The update channel is taken from the client BEFORE the client goes behind
 /// its lock, which is what lets a subscription read updates while a slow
@@ -541,6 +548,10 @@ pub async fn prepare_socket_path(path: &Path) -> Result<()> {
 /// against the shared client (serializing access through the mutex), and
 /// write the response back. Returns when the peer closes the connection.
 ///
+/// The client lock is held for the dispatch alone: a `send` with files is
+/// waited for without it, so an upload holds up its own connection and no
+/// other.
+///
 /// A `subscribe` request turns the rest of the connection into an event
 /// stream (see [`run_subscription`]); it is answered here, never by the
 /// dispatcher, and never takes the client lock.
@@ -604,8 +615,13 @@ pub async fn handle_connection<C: TelegramClient>(
                 .await;
             }
             Ok(req) => {
-                let guard = client.lock().await;
-                serve::dispatch(&*guard, req).await
+                let dispatched = {
+                    let guard = client.lock().await;
+                    serve::dispatch(&*guard, req).await
+                };
+                dispatched
+                    .response(uploads_cut(subscriptions.shutdown.clone()))
+                    .await
             }
             Err(e) => {
                 let id = extract_id(&line);
@@ -615,6 +631,19 @@ pub async fn handle_connection<C: TelegramClient>(
         write_response(&mut write, &response).await?;
     }
     Ok(())
+}
+
+/// Resolves once `tg serve`, shutting down, waits for no upload any more. For
+/// one TDLib was handed when the shutdown had begun that is at once: nothing
+/// says how much of the drain is left.
+async fn uploads_cut(mut shutdown: watch::Receiver<bool>) {
+    if *shutdown.borrow() {
+        return;
+    }
+    // An error says the switch itself is gone, which only happens when serve is
+    // going away anyway.
+    let _ = shutdown.wait_for(|stop| *stop).await;
+    tokio::time::sleep(Duration::from_secs(UPLOAD_GRACE_SECS)).await;
 }
 
 /// Carry TDLib updates to one subscriber as [`StreamEvent`] frames until the
@@ -786,13 +815,16 @@ fn extract_id(line: &str) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicI64, Ordering};
 
     use tempfile::TempDir;
+    use tokio::task::JoinHandle;
 
     use super::*;
     use crate::client::mock::{MockClient, PollMeets, Serving};
     use crate::faults::stand_in::{Mood, Receiver, faults_to, once, report_panics_to};
+    use crate::media_send::SendOutcomes;
+    use crate::media_send::fixtures::{delivered, failed};
 
     #[test]
     fn extract_id_from_partial_request() {
@@ -1362,6 +1394,135 @@ mod tests {
         answered(stream).await;
     }
 
+    /// A client whose files are confirmed only by what a test notes, and the two
+    /// handles a test does it with: how many files it was handed, whose
+    /// messages' temporary ids are 1 to that, and where to note.
+    fn uploading() -> (MockClient, Arc<AtomicI64>, Arc<SendOutcomes>) {
+        let client = MockClient {
+            uploads_wait: true,
+            ..MockClient::default()
+        };
+        let (queued, outcomes) = (client.files_queued.clone(), client.send_outcomes.clone());
+        (client, queued, outcomes)
+    }
+
+    /// Ask, on a connection of its own, to send the file `name` to chat 42.
+    fn ask_to_send(path: &Path, dir: &TempDir, name: &str) -> JoinHandle<serde_json::Value> {
+        let file = dir.path().join(name);
+        std::fs::write(&file, b"bytes").unwrap();
+        let request = serde_json::json!({"id": name, "cmd": "send", "args": {
+            "message": "", "id": 42, "files": [{"path": file.to_string_lossy()}],
+        }});
+        let path = path.to_path_buf();
+        tokio::spawn(async move { ask(&path, &request.to_string()).await })
+    }
+
+    #[tokio::test]
+    async fn other_requests_are_answered_while_uploads_are_waited_for() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("tg.sock");
+        let (client, queued, outcomes) = uploading();
+        let served = Served::start(client, path.clone(), &Faults::off());
+        served.listening().await;
+
+        let film = ask_to_send(&path, &dir, "film.mov");
+        until("TDLib has the film", || queued.load(Ordering::SeqCst) == 1).await;
+        let plan = ask_to_send(&path, &dir, "plan.pdf");
+        until("TDLib has the plan", || queued.load(Ordering::SeqCst) == 2).await;
+
+        // Each on a connection of its own, as Mycelium and Postmaster ask.
+        let text = r#"{"id":"t","cmd":"send","args":{"message":"hi","id":42}}"#;
+        for line in [CHATS, text, WHOAMI] {
+            assert_eq!(ask(&path, line).await["ok"], true, "{line}");
+        }
+        assert!(!film.is_finished() && !plan.is_finished());
+
+        // Each upload is answered with its own outcome, whichever ends first.
+        outcomes.note(&failed(2, 42, "FILE_PARTS_INVALID"));
+        let plan = plan.await.unwrap();
+        assert_eq!(plan["id"], "plan.pdf");
+        assert_eq!(plan["ok"], false, "{plan}");
+        assert_eq!(plan["result"]["elements"]["failed"][0]["index"], 0);
+        assert!(!film.is_finished());
+        outcomes.note(&delivered(1, 900, 42));
+        let film = film.await.unwrap();
+        assert_eq!(film["id"], "film.mov");
+        assert_eq!(film["result"]["message_id"], 900, "{film}");
+
+        served.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_upload_in_flight_at_stop_is_answered_as_unknown_and_holds_nothing_up() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("tg.sock");
+        let receiver = Receiver::start(Mood::Answers).await;
+        let faults = faults_to(&receiver, dir.path());
+        let (client, queued, _outcomes) = uploading();
+        let shutdowns = client.serving.shutdowns.clone();
+        let served = Served::start(client, path.clone(), &faults);
+        served.listening().await;
+        let film = ask_to_send(&path, &dir, "film.mov");
+        until("TDLib has it", || queued.load(Ordering::SeqCst) == 1).await;
+
+        let stopped = tokio::time::Instant::now();
+        served.stop().await.unwrap();
+        assert!(stopped.elapsed() < Duration::from_secs(SHUTDOWN_DRAIN_SECS));
+        assert_eq!(
+            film.await.unwrap(),
+            serde_json::json!({"id": "film.mov", "ok": false,
+                "error": "send: 1 of 1 file(s) were still uploading when tg was stopped; still unconfirmed and may yet be delivered — check the chat before resending: files[0] ('film.mov')",
+                "result": {"chat_id": 42, "elements": {"unconfirmed": [0]}},
+            })
+        );
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 1, "TDLib is closed");
+        assert_eq!(receiver.faults(), []);
+    }
+
+    #[tokio::test]
+    async fn an_upload_begun_while_it_stops_is_answered_at_once() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("tg.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (client, ..) = uploading();
+        let (subscriptions, _updates, stop) = subscriptions();
+        stop.send_replace(true);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let client = Arc::new(Mutex::new(client));
+            handle_connection(stream, client, subscriptions, serve::Access::Full).await
+        });
+
+        let asked = tokio::time::Instant::now();
+        let film = ask_to_send(&path, &dir, "film.mov").await.unwrap();
+        assert_eq!(film["result"]["elements"]["unconfirmed"][0], 0, "{film}");
+        assert!(asked.elapsed() < Duration::from_secs(UPLOAD_GRACE_SECS));
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_ends_as_it_stops_is_answered_as_delivered() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("tg.sock");
+        let (client, queued, outcomes) = uploading();
+        let served = Served::start(client, path.clone(), &Faults::off());
+        served.listening().await;
+        let plan = ask_to_send(&path, &dir, "plan.pdf");
+        until("TDLib has it", || queued.load(Ordering::SeqCst) == 1).await;
+
+        let stopping = tokio::spawn(served.stop());
+        tokio::time::timeout(LIMIT, async {
+            while UnixStream::connect(&path).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("it takes no more connections");
+        outcomes.note(&delivered(1, 900, 42));
+        assert_eq!(plan.await.unwrap()["result"]["message_id"], 900);
+        stopping.await.unwrap().unwrap();
+    }
+
     /// What must never be in a fault, in every error and panic the paths below meet: a message's
     /// text, a name, a phone number and a chat's id. All fictional.
     const MARKS: [&str; 4] = [
@@ -1389,7 +1550,7 @@ mod tests {
     struct Served {
         path: PathBuf,
         stop: tokio::sync::oneshot::Sender<()>,
-        task: tokio::task::JoinHandle<Result<()>>,
+        task: JoinHandle<Result<()>>,
         faults: Faults,
     }
 
