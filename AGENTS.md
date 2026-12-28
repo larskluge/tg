@@ -151,14 +151,6 @@ target/
 └── release/tg
 ```
 
-<!-- BEGIN OWL -->
-## Testing (owl tier: ci-gated)
-
-- Before landing: the tests your change touches, plus `cargo test -- cli::tests agents_md` (smoke). Never the full suite in-session.
-- One test: `cargo test <test_name>`.
-- Full suite: GitHub CI (`ci.yml`). After pushing a change it covers, `gh run watch --exit-status`: the deploy waits on it.
-<!-- END OWL -->
-
 ## Land
 
 1. **Verify**: the tests your change touches, plus the smoke (above).

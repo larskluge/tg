@@ -1,6 +1,6 @@
 # Build and test
 
-The everyday commands and the owl tier are in [AGENTS.md](../AGENTS.md); these are the notes behind
+The everyday commands are in [AGENTS.md](../AGENTS.md); these are the notes behind
 the tests that talk to a real TDLib.
 
 **Testing against real TDLib:** static requests (`parseTextEntities`, `getMarkdownText`,
