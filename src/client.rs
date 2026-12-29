@@ -1723,13 +1723,18 @@ async fn build_formatted_body(
 /// The caption rides on the FIRST content only — Telegram shows one caption per
 /// album, and repeating it would either be shown once anyway or, worse, be
 /// shown per element depending on the client. `show_caption_above_media` is
-/// `false` on every photo because TDLib requires the flag to agree across an
-/// album, so it is fixed here rather than exposed.
+/// `false` on every photo and video because TDLib requires the flag to agree
+/// across an album, so it is fixed here rather than exposed.
 ///
 /// `disable_content_type_detection: true` on documents is what makes the
 /// caller's `kind` authoritative: without it Telegram may re-read a `.jpg` sent
 /// as a file and present it as a photo, changing a payload a human already
 /// approved.
+///
+/// A video and an audio file carry the caller's measures, `0` for one it does
+/// not know: `tg` has nothing to probe them with, so a video claims no
+/// `supports_streaming` either, and an audio file goes without a title or a
+/// performer, which Telegram may read from its tags.
 ///
 /// A voice note carries the caller's length and waveform as they are: `tg`
 /// neither probes nor transcodes the recording (Ogg Opus, mono, as TDLib
@@ -1742,7 +1747,8 @@ async fn build_media_contents(
 ) -> Result<Vec<tdlib_rs::enums::InputMessageContent>> {
     use tdlib_rs::enums::{InputFile, InputMessageContent};
     use tdlib_rs::types::{
-        InputFileLocal, InputMessageDocument, InputMessagePhoto, InputMessageVoiceNote,
+        InputFileLocal, InputMessageAudio, InputMessageDocument, InputMessagePhoto,
+        InputMessageVideo, InputMessageVoiceNote,
     };
 
     let caption = if caption.trim().is_empty() {
@@ -1771,6 +1777,35 @@ async fn build_media_contents(
                         show_caption_above_media: false,
                         self_destruct_type: None,
                         has_spoiler: false,
+                    })
+                }
+                Presentation::Video {
+                    duration,
+                    width,
+                    height,
+                } => InputMessageContent::InputMessageVideo(InputMessageVideo {
+                    video: input,
+                    thumbnail: None,
+                    cover: None,
+                    start_timestamp: 0,
+                    added_sticker_file_ids: vec![],
+                    duration: *duration,
+                    width: *width,
+                    height: *height,
+                    supports_streaming: false,
+                    caption,
+                    show_caption_above_media: false,
+                    self_destruct_type: None,
+                    has_spoiler: false,
+                }),
+                Presentation::Audio { duration } => {
+                    InputMessageContent::InputMessageAudio(InputMessageAudio {
+                        audio: input,
+                        album_cover_thumbnail: None,
+                        duration: *duration,
+                        title: String::new(),
+                        performer: String::new(),
+                        caption,
                     })
                 }
                 Presentation::File => {
@@ -8540,6 +8575,109 @@ mod tdlib_parse_tests {
             let caption = note.caption.as_ref().expect("the words are its caption");
             assert_eq!(caption.text, "listen");
             assert_eq!(caption.entities.len(), 1);
+        })
+        .await;
+    }
+
+    fn media_file(path: &str, presentation: Presentation) -> MediaFile {
+        MediaFile {
+            path: std::path::PathBuf::from(path),
+            size: 5,
+            presentation,
+        }
+    }
+
+    /// The JSON `sendMessage` hands TDLib for each file, as its
+    /// `input_message_content`, under the caption `<b>the terrace</b>`.
+    async fn captioned_wire(files: &[MediaFile], client_id: i32) -> Vec<serde_json::Value> {
+        build_media_contents(
+            "<b>the terrace</b>",
+            Some(ParseMode::Html),
+            files,
+            client_id,
+        )
+        .await
+        .expect("valid HTML must parse")
+        .iter()
+        .map(|content| serde_json::to_value(content).unwrap())
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn a_video_is_tdlibs_video_with_the_callers_measures_or_zeros() {
+        with_tdlib(|cid| async move {
+            let wire = captioned_wire(
+                &[
+                    media_file(
+                        "/outbox/42/0/terrace.mp4",
+                        Presentation::Video {
+                            duration: 14,
+                            width: 1280,
+                            height: 720,
+                        },
+                    ),
+                    media_file(
+                        "/outbox/42/1/garden.mp4",
+                        Presentation::Video {
+                            duration: 0,
+                            width: 0,
+                            height: 0,
+                        },
+                    ),
+                ],
+                cid,
+            )
+            .await;
+            assert_eq!(wire.len(), 2);
+            for (video, path, (duration, width, height)) in [
+                (&wire[0], "/outbox/42/0/terrace.mp4", (14, 1280, 720)),
+                (&wire[1], "/outbox/42/1/garden.mp4", (0, 0, 0)),
+            ] {
+                assert_eq!(video["@type"], "inputMessageVideo");
+                assert_eq!(video["video"]["@type"], "inputFileLocal");
+                assert_eq!(video["video"]["path"], path);
+                assert_eq!(video["duration"], duration);
+                assert_eq!(video["width"], width);
+                assert_eq!(video["height"], height);
+                assert_eq!(video["supports_streaming"], false);
+                assert_eq!(video["show_caption_above_media"], false);
+                assert_eq!(video["has_spoiler"], false);
+            }
+            assert_eq!(wire[0]["caption"]["text"], "the terrace");
+            assert_eq!(wire[0]["caption"]["entities"].as_array().unwrap().len(), 1);
+            assert!(wire[1]["caption"].is_null(), "the first alone has words");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_audio_file_is_tdlibs_audio_with_the_callers_length_or_zero() {
+        with_tdlib(|cid| async move {
+            let wire = captioned_wire(
+                &[
+                    media_file(
+                        "/outbox/42/0/summer mix.mp3",
+                        Presentation::Audio { duration: 200 },
+                    ),
+                    media_file("/outbox/42/1/memo.m4a", Presentation::Audio { duration: 0 }),
+                ],
+                cid,
+            )
+            .await;
+            assert_eq!(wire.len(), 2);
+            for (audio, path, duration) in [
+                (&wire[0], "/outbox/42/0/summer mix.mp3", 200),
+                (&wire[1], "/outbox/42/1/memo.m4a", 0),
+            ] {
+                assert_eq!(audio["@type"], "inputMessageAudio");
+                assert_eq!(audio["audio"]["@type"], "inputFileLocal");
+                assert_eq!(audio["audio"]["path"], path);
+                assert_eq!(audio["duration"], duration);
+                assert_eq!(audio["title"], "");
+                assert_eq!(audio["performer"], "");
+            }
+            assert_eq!(wire[0]["caption"]["text"], "the terrace");
+            assert!(wire[1]["caption"].is_null(), "the first alone has words");
         })
         .await;
     }

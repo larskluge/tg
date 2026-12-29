@@ -1,7 +1,8 @@
 # Sending
 
-`tg send` and the serve `send` request: parse modes, attachments, albums and voice notes. The rules
-every change keeps are in [AGENTS.md](../../AGENTS.md); this file is how it works as built.
+`tg send` and the serve `send` request: parse modes, attachments, albums, videos, audio files and
+voice notes. The rules every change keeps are in [AGENTS.md](../../AGENTS.md); this file is how it
+works as built.
 
 **TDLib HTML parse mode is not HTML:** `textParseModeHTML` accepts only Telegram's tag
 whitelist — `b`/`strong`, `i`/`em`, `u`/`ins`, `s`/`strike`/`del`, `a href`, `code`, `pre`
@@ -68,9 +69,11 @@ told about. Facts worth not re-deriving:
   `tg` renames nothing and cannot. `disable_content_type_detection: true` on documents is what
   stops Telegram re-reading a `kind: file` and showing it as a photo — the caller's `kind` decides
   how the message looks, so it must not be re-derived from the bytes.
-- **TDLib groups only same-typed contents into an album**, so a request mixing `photo` and `file`
-  is refused rather than split into two messages. One socket request is one Telegram message,
-  which is what makes a caller's retry safe.
+- **The files of one request are all of one kind.** TDLib puts a document or an audio file in an
+  album with its own kind alone (`is_homogenous_media_group_content`); it would group a photo with a
+  video, and `tg` refuses that mix with the rest. A mixed request is refused rather than split into
+  two messages: one socket request is one Telegram message, which is what makes a caller's retry
+  safe.
 - **The media path's confirmation semantics are NOT the text path's**, and that is the point.
   `sendMessage` with a local file returns a *pending* message id and uploads afterwards; the text
   path's "timeout returns Ok with the temporary local id" would report a delivery that may never
@@ -161,6 +164,22 @@ one path where it cannot be repaired. Four facts hold the fix together:
 refuses one, so `is_album(count) = count > 1` picks the plain `sendMessage` — which is also what
 makes a caller's retry of a single remaining element work with no special case at either end
 (`a_single_file_is_not_an_album`, `a_retry_of_the_one_remaining_file_is_a_single_file_send`).
+
+**Sending a video or an audio file (`files[].kind: "video"`, `"audio"`, since 0.29.0):** the contract
+is in `README.md` → *A video or an audio file*. Postmaster decides the kind from the file's type;
+`tg` never sniffs. What TDLib does with it, read from its source at `11e254af` (1.8.61), not measured:
+
+- **Unknown measures are `0`, and TDLib takes them.** Nothing here can probe a file (the image has no
+  ffmpeg). `create_input_message_content` passes `duration`, `width` and `height` on as given
+  (`get_dimensions` makes one unknown side both), and they reach Telegram in
+  `documentAttributeVideo` or `documentAttributeAudio`. `supports_streaming` is `false`, since only
+  the file's own layout could say otherwise.
+- **The type sent is the filename's**: `MimeType::from_extension`, and where that is no `video/*` or
+  `audio/*`, `video/mp4` or `audio/mpeg`. So the name on disk must carry the file's real extension.
+- **A silent video stays a video**: `VideosManager::get_input_media` sets `nosound_video`, without
+  which Telegram turns one into a GIF.
+- **An audio file goes with an empty title and performer**, which TDLib documents as "may be replaced
+  by the server". It reads back as `[Audio: <title, else file name> (m:ss)]`.
 
 **Sending a voice note (`files[].kind: "voice"`, since 0.18.0):** for Tavola's voice recording
 (tavola-qdwo), through Postmaster's send; ticket tg-a2e. The contract is in `README.md` → *A voice

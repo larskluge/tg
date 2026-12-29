@@ -989,6 +989,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dispatch_send_carries_a_video_and_an_audio_file_by_their_kind() {
+        use crate::media::Presentation;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("terrace.mp4");
+        std::fs::write(&path, b"bytes").unwrap();
+
+        let client = MockClient::default();
+        for (kind, presentation) in [
+            (
+                "video",
+                Presentation::Video {
+                    duration: 0,
+                    width: 0,
+                    height: 0,
+                },
+            ),
+            ("audio", Presentation::Audio { duration: 0 }),
+        ] {
+            // As Postmaster names a file it has nothing to measure with.
+            let args = json!({"message": "", "id": 42, "files": [{"path": path.to_string_lossy(), "kind": kind}]});
+            let res = dispatch(&client, req("7h", "send", args)).await;
+            assert!(res.ok, "{:?}", res.error);
+            let sent = client.media_sent.lock().unwrap();
+            assert_eq!(sent.last().unwrap().3[0].presentation, presentation);
+        }
+
+        let args = json!({"message": "", "id": 42, "files": [{"path": "/nope/a.mp4", "kind": "video", "waveform": [0]}]});
+        let res = dispatch(&client, req("7i", "send", args)).await;
+        assert!(!res.ok);
+        assert!(
+            res.error
+                .unwrap()
+                .contains("waveform is set but kind is `video`")
+        );
+        assert_eq!(
+            client.media_sent.lock().unwrap().len(),
+            2,
+            "nothing was sent"
+        );
+    }
+
+    #[tokio::test]
     async fn dispatch_send_refuses_a_bad_file_in_band() {
         // A malformed attachment set comes back as a normal error response, so
         // the caller can retry; nothing is sent.

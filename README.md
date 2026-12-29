@@ -338,9 +338,9 @@ Per entry:
 | field | meaning |
 |---|---|
 | `path` | **required**, absolute, must exist and be readable *by the daemon* |
-| `kind` | `"photo"`, `"file"` or `"voice"` (since 0.18.0); absent means `"file"` |
-| `width`/`height` | photo pixel dimensions; `0` or absent lets Telegram work them out. Only read for `"photo"` |
-| `duration` | a voice note's length in whole seconds, 1 or more. Required for `"voice"`, refused for any other kind |
+| `kind` | `"photo"`, `"video"` or `"audio"` (since 0.29.0), `"file"` or `"voice"` (since 0.18.0); absent means `"file"` |
+| `width`/`height` | pixel dimensions of a `"photo"` or a `"video"`; `0` or absent says they are not known. Read for no other kind |
+| `duration` | length in whole seconds: a voice note's, 1 or more, required for `"voice"`; a `"video"`'s or an `"audio"` file's, where `0` or absent says it is not known. Refused for any other kind |
 | `waveform` | a voice note's waveform: exactly 64 integers, each 0-100, oldest first. Required for `"voice"`, refused for any other kind |
 
 `files[]` is as closed as `send` itself — an unknown key is refused:
@@ -359,16 +359,17 @@ Refused in-band, with nothing sent, before any Telegram lookup:
 - `files` present but empty (omit the key instead)
 - more than 10 entries (`a Telegram album carries at most 10`)
 - an unknown `kind`
-- `"photo"` and `"file"` mixed in one request — TDLib groups only same-typed contents, so there is
-  no single message to send; split it into two
+- kinds mixed in one request (`mixes kind`) — the files of one message are all of one kind, so
+  there is no single message to send; split it into two
 - a relative path, a missing file, a directory, or a file the daemon cannot open
 - a file over 2,097,152,000 bytes, the most Telegram takes from an account without Premium (since
   0.28.0)
-- a `width`/`height` on a `"file"` entry, or a negative dimension
+- a `width`/`height` on a `"file"` entry, any on an `"audio"` one (even `0`), or a negative dimension
+- a negative `duration` on a `"video"` or an `"audio"` entry, or a `waveform` on one
 - a `"voice"` entry beside any other file, or any `width`/`height` on one (even `0`)
 - a `"voice"` entry without `duration` or `waveform`, a `duration` under 1, a `waveform` of other
   than 64 levels or with a level outside 0-100 (named by its index); a `duration` or `waveform`
-  on another kind
+  on a `"photo"` or a `"file"`
 
 A `"photo"` over 10 MiB (10,485,760 bytes) and an empty file are refused with nothing sent too, by
 TDLib and in its words, once the chat is found.
@@ -463,6 +464,31 @@ caller "this was a media send".
 
 A daemon that predates attachments refuses the key loudly — "unknown field \`files\`" — and
 delivers nothing, so no capability probe is needed.
+
+##### A video or an audio file (since 0.29.0)
+
+`"kind": "video"` sends the file as a Telegram **video** (`inputMessageVideo`), played in the chat,
+and `"kind": "audio"` as an **audio track** (`inputMessageAudio`), in place of a document to
+download. 1-10 of one kind go as one album, the caption on the first:
+
+```json
+{"id": "1", "cmd": "send", "args": {
+  "id": 5550001,
+  "message": "The terrace at noon",
+  "files": [{"path": "/outbox/42/0/terrace.mp4", "kind": "video", "duration": 14, "width": 1280, "height": 720}]
+}}
+```
+
+- **The kind is the caller's to decide, and the encoding its to know**: `tg` never looks into the
+  file. Telegram plays an MP4 (H.264) as a video, an MP3 or an M4A as an audio track; send any other
+  type as `"file"`.
+- **A measure the caller does not know is left out**, and goes to Telegram as `0`: `tg` has nothing
+  to read it from the file with. Whether a bubble then shows a length before it is played is
+  Telegram's and the reading app's, and not measured.
+- An audio file goes without a title or a performer: the app that shows it falls back to its filename.
+- A message listing reads it back as `content_type: "video"` or `"audio"`
+  ([the texts](#a-messages-text-and-its-caption)).
+- A daemon older than 0.29.0 refuses it loudly, having sent nothing: `kind 'video' is not supported`.
 
 ##### A voice note (since 0.18.0)
 

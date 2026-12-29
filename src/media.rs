@@ -5,11 +5,12 @@
 //! Two facts shape everything here. First, **no TDLib `Input*` type carries a
 //! filename or a MIME type** — the recipient is shown the basename of the local
 //! path — so the caller is responsible for materialising each file under the
-//! name it should arrive as, and `tg` renames nothing. Second, TDLib groups
-//! only same-typed contents into an album, so a request that mixes a photo with
-//! a document has no single-message rendering and is refused rather than
-//! silently split into two messages. A voice note goes in no album at all, so
-//! it is always the request's one file.
+//! name it should arrive as, and `tg` renames nothing. Second, the files of one
+//! message are all of one kind: Telegram puts no document and no audio file in an
+//! album with anything else, so a request that mixes kinds is refused rather than
+//! silently split into two messages (a photo beside a video, which Telegram could
+//! group, is refused with the rest). A voice note goes in no album at all, so it is
+//! always the request's one file.
 
 use std::path::{Path, PathBuf};
 
@@ -44,20 +45,21 @@ pub const WAVEFORM_MAX: i64 = 100;
 pub struct SendFile {
     /// Absolute path to the file. Its basename is what the recipient sees.
     pub path: String,
-    /// `photo`, `file` or `voice`; absent means `file`. Kept as a string so
-    /// this struct stays a transparent wire mirror and the error text stays
-    /// ours.
+    /// `photo`, `video`, `audio`, `file` or `voice`; absent means `file`. Kept
+    /// as a string so this struct stays a transparent wire mirror and the error
+    /// text stays ours.
     #[serde(default)]
     pub kind: Option<String>,
-    /// Photo pixel width; `0` or absent lets TDLib work it out.
+    /// Pixel width of a photo or a video; `0` or absent says it is not known.
     #[serde(default)]
     pub width: Option<i32>,
-    /// Photo pixel height; `0` or absent lets TDLib work it out.
+    /// Pixel height of a photo or a video; `0` or absent says it is not known.
     #[serde(default)]
     pub height: Option<i32>,
-    /// A voice note's length in whole seconds, 1 or more. Required for kind
-    /// `voice`, refused for any other. Wider than TDLib's `int32` so an
-    /// out-of-range value is refused in our words, not serde's.
+    /// Length in whole seconds: required for kind `voice`, 1 or more; for
+    /// `video` and `audio`, `0` or absent says it is not known; refused for any
+    /// other. Wider than TDLib's `int32` so an out-of-range value is refused in
+    /// our words, not serde's.
     #[serde(default)]
     pub duration: Option<i64>,
     /// A voice note's waveform: exactly [`WAVEFORM_LEVELS`] levels, oldest
@@ -73,6 +75,10 @@ pub struct SendFile {
 pub enum MediaKind {
     /// An inline image.
     Photo,
+    /// A video played in the chat.
+    Video,
+    /// An audio track: played in the chat, by its title or its filename.
+    Audio,
     /// A document — an attachment with a filename, whatever its content type.
     File,
     /// A voice note: an Ogg Opus recording shown with a play button, its
@@ -88,9 +94,11 @@ impl MediaKind {
         match value {
             None | Some("file") => Ok(Self::File),
             Some("photo") => Ok(Self::Photo),
+            Some("video") => Ok(Self::Video),
+            Some("audio") => Ok(Self::Audio),
             Some("voice") => Ok(Self::Voice),
             Some(other) => Err(TgError::Other(format!(
-                "kind '{other}' is not supported. Expected `photo`, `file` or `voice`"
+                "kind '{other}' is not supported. Expected `photo`, `video`, `audio`, `file` or `voice`"
             ))),
         }
     }
@@ -98,6 +106,8 @@ impl MediaKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Photo => "photo",
+            Self::Video => "video",
+            Self::Audio => "audio",
             Self::File => "file",
             Self::Voice => "voice",
         }
@@ -105,14 +115,24 @@ impl MediaKind {
 }
 
 /// What the client builds for one file, with exactly the measures its kind
-/// reads: a photo's dimensions, a voice note's length and waveform, nothing
-/// for a document.
+/// reads: a photo's dimensions, a video's length and dimensions, an audio
+/// file's length, a voice note's length and waveform, nothing for a document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Presentation {
     /// `0` for a dimension lets TDLib work it out.
     Photo {
         width: i32,
         height: i32,
+    },
+    /// `0` for a measure says the caller does not know it.
+    Video {
+        duration: i32,
+        width: i32,
+        height: i32,
+    },
+    /// `0` for the length says the caller does not know it.
+    Audio {
+        duration: i32,
     },
     File,
     Voice(VoiceNote),
@@ -122,6 +142,8 @@ impl Presentation {
     pub fn kind(&self) -> MediaKind {
         match self {
             Self::Photo { .. } => MediaKind::Photo,
+            Self::Video { .. } => MediaKind::Video,
+            Self::Audio { .. } => MediaKind::Audio,
             Self::File => MediaKind::File,
             Self::Voice(_) => MediaKind::Voice,
         }
@@ -249,7 +271,7 @@ pub fn validate_files(files: Option<&[SendFile]>) -> Result<Vec<MediaFile>> {
         && let Some(other) = kinds.iter().position(|k| k != kind)
     {
         return Err(TgError::Other(format!(
-            "send: files mixes kind `{}` (files[0]) with kind `{}` (files[{other}]); TDLib groups only same-typed contents into one message — split it into two sends",
+            "send: files mixes kind `{}` (files[0]) with kind `{}` (files[{other}]); the files of one message are all of one kind — split it into two sends",
             kind.as_str(),
             kinds[other].as_str()
         )));
@@ -295,23 +317,30 @@ fn presentation(i: usize, file: &SendFile) -> Result<Presentation> {
     let kind = MediaKind::parse(file.kind.as_deref())
         .map_err(|e| TgError::Other(format!("send: files[{i}]: {e}")))?;
     validate_dimensions(i, file, kind)?;
-    if kind != MediaKind::Voice {
-        for (name, set) in [
-            ("duration", file.duration.is_some()),
-            ("waveform", file.waveform.is_some()),
-        ] {
-            if set {
-                return Err(TgError::Other(format!(
-                    "send: files[{i}].{name} is set but kind is `{}`; duration and waveform are read only for kind `voice`",
-                    kind.as_str()
-                )));
-            }
-        }
+    if file.duration.is_some()
+        && !matches!(kind, MediaKind::Voice | MediaKind::Video | MediaKind::Audio)
+    {
+        return Err(TgError::Other(format!(
+            "send: files[{i}].duration is set but kind is `{}`; a duration is read only for kind `voice`, `video` or `audio`",
+            kind.as_str()
+        )));
     }
+    if file.waveform.is_some() && kind != MediaKind::Voice {
+        return Err(TgError::Other(format!(
+            "send: files[{i}].waveform is set but kind is `{}`; a waveform is read only for kind `voice`",
+            kind.as_str()
+        )));
+    }
+    let (width, height) = (file.width.unwrap_or(0), file.height.unwrap_or(0));
     Ok(match kind {
-        MediaKind::Photo => Presentation::Photo {
-            width: file.width.unwrap_or(0),
-            height: file.height.unwrap_or(0),
+        MediaKind::Photo => Presentation::Photo { width, height },
+        MediaKind::Video => Presentation::Video {
+            duration: length_if_known(i, file)?,
+            width,
+            height,
+        },
+        MediaKind::Audio => Presentation::Audio {
+            duration: length_if_known(i, file)?,
         },
         MediaKind::File => Presentation::File,
         MediaKind::Voice => Presentation::Voice(voice_note(i, file)?),
@@ -323,19 +352,45 @@ fn validate_dimensions(i: usize, file: &SendFile, kind: MediaKind) -> Result<()>
         let Some(value) = value else { continue };
         if value < 0 {
             return Err(TgError::Other(format!(
-                "send: files[{i}].{name} is {value}; pixel dimensions cannot be negative (use 0 to let Telegram work it out)"
+                "send: files[{i}].{name} is {value}; pixel dimensions cannot be negative (use 0 for one you do not know)"
             )));
         }
-        // A voice note takes no dimension at all, not even the `0` a document
-        // tolerates: there is nothing for one to describe.
-        if (value != 0 && kind != MediaKind::Photo) || kind == MediaKind::Voice {
+        let read = match kind {
+            MediaKind::Photo | MediaKind::Video => true,
+            MediaKind::File => value == 0,
+            // A sound takes no dimension at all, not even the `0` a document
+            // tolerates: there is nothing for one to describe.
+            MediaKind::Audio | MediaKind::Voice => false,
+        };
+        if !read {
             return Err(TgError::Other(format!(
-                "send: files[{i}].{name} is set but kind is `{}`; dimensions are read only for kind `photo`",
+                "send: files[{i}].{name} is set but kind is `{}`; dimensions are read only for kind `photo` or `video`",
                 kind.as_str()
             )));
         }
     }
     Ok(())
+}
+
+/// The length of a video or an audio file, `0` where the caller names none: it
+/// may have nothing to measure the file with, and Telegram takes it so.
+fn length_if_known(i: usize, file: &SendFile) -> Result<i32> {
+    match file.duration {
+        None => Ok(0),
+        Some(seconds) if seconds < 0 => Err(TgError::Other(format!(
+            "send: files[{i}].duration is {seconds}; a length cannot be negative (use 0 for one you do not know)"
+        ))),
+        Some(seconds) => tdlib_seconds(i, seconds),
+    }
+}
+
+fn tdlib_seconds(i: usize, seconds: i64) -> Result<i32> {
+    i32::try_from(seconds).map_err(|_| {
+        TgError::Other(format!(
+            "send: files[{i}].duration is {seconds}; that is more seconds than Telegram takes ({})",
+            i32::MAX
+        ))
+    })
 }
 
 /// A voice note's length and waveform, both required: without them Telegram
@@ -352,12 +407,7 @@ fn voice_note(i: usize, file: &SendFile) -> Result<VoiceNote> {
                 "send: files[{i}].duration is {seconds}; a voice note lasts 1 second or more"
             )));
         }
-        Some(seconds) => i32::try_from(seconds).map_err(|_| {
-            TgError::Other(format!(
-                "send: files[{i}].duration is {seconds}; that is more seconds than Telegram takes ({})",
-                i32::MAX
-            ))
-        })?,
+        Some(seconds) => tdlib_seconds(i, seconds)?,
     };
 
     let Some(waveform) = &file.waveform else {
@@ -467,12 +517,16 @@ mod tests {
         let path = file_at(&dir, "a.jpg");
         let err = validate_files(Some(&[
             entry(&path, Some("photo")),
-            entry(&path, Some("video")),
+            entry(&path, Some("sticker")),
         ]))
         .unwrap_err()
         .to_string();
         assert!(err.contains("files[1]"), "{err}");
-        assert!(err.contains("kind 'video'"), "{err}");
+        assert!(err.contains("kind 'sticker'"), "{err}");
+        for kind in ["photo", "video", "audio", "file", "voice"] {
+            assert!(err.contains(&format!("`{kind}`")), "{err}");
+            assert_eq!(MediaKind::parse(Some(kind)).unwrap().as_str(), kind);
+        }
     }
 
     #[test]
@@ -745,6 +799,140 @@ mod tests {
             file.waveform = Some(vec![0; 64]);
             let err = refusal(file);
             assert!(err.contains("files[0].waveform is set"), "{err}");
+        }
+    }
+
+    fn measured(path: &str, kind: &str, measures: serde_json::Value) -> SendFile {
+        let mut file = serde_json::json!({"path": path, "kind": kind});
+        file.as_object_mut()
+            .unwrap()
+            .extend(measures.as_object().unwrap().clone());
+        serde_json::from_value(file).unwrap()
+    }
+
+    #[test]
+    fn a_video_carries_its_measures_and_zeros_for_the_ones_not_named() {
+        let dir = TempDir::new().unwrap();
+        let path = file_at(&dir, "terrace.mp4");
+        let cases = [
+            (
+                serde_json::json!({"duration": 14, "width": 1280, "height": 720}),
+                (14, 1280, 720),
+            ),
+            (serde_json::json!({"duration": 0, "width": 0}), (0, 0, 0)),
+            (serde_json::json!({}), (0, 0, 0)),
+        ];
+        for (measures, (duration, width, height)) in cases {
+            let files = validate_files(Some(&[measured(&path, "video", measures)])).unwrap();
+            assert_eq!(
+                files[0].presentation,
+                Presentation::Video {
+                    duration,
+                    width,
+                    height
+                }
+            );
+            assert_eq!(files[0].kind(), MediaKind::Video);
+        }
+    }
+
+    #[test]
+    fn an_audio_file_carries_its_length_and_zero_when_none_is_named() {
+        let dir = TempDir::new().unwrap();
+        let path = file_at(&dir, "summer mix.mp3");
+        for (measures, duration) in [
+            (serde_json::json!({"duration": 200}), 200),
+            (serde_json::json!({}), 0),
+        ] {
+            let files = validate_files(Some(&[measured(&path, "audio", measures)])).unwrap();
+            assert_eq!(files[0].presentation, Presentation::Audio { duration });
+            assert_eq!(files[0].kind(), MediaKind::Audio);
+        }
+    }
+
+    #[test]
+    fn a_measure_a_video_or_an_audio_file_does_not_take_is_refused() {
+        // Nonexistent paths: each refusal comes before the disk is read.
+        let past_range = i64::from(i32::MAX) + 1;
+        let cases = [
+            (
+                "video",
+                serde_json::json!({"waveform": [0]}),
+                "files[0].waveform is set but kind is `video`",
+            ),
+            (
+                "video",
+                serde_json::json!({"width": -1}),
+                "files[0].width is -1; pixel dimensions cannot be negative",
+            ),
+            (
+                "video",
+                serde_json::json!({"duration": -1}),
+                "files[0].duration is -1; a length cannot be negative",
+            ),
+            (
+                "video",
+                serde_json::json!({"duration": past_range}),
+                "more seconds than Telegram takes",
+            ),
+            (
+                "audio",
+                serde_json::json!({"waveform": [0]}),
+                "files[0].waveform is set but kind is `audio`",
+            ),
+            (
+                "audio",
+                serde_json::json!({"width": 0}),
+                "files[0].width is set but kind is `audio`",
+            ),
+            (
+                "audio",
+                serde_json::json!({"height": 480}),
+                "files[0].height is set but kind is `audio`",
+            ),
+            (
+                "audio",
+                serde_json::json!({"duration": -1}),
+                "files[0].duration is -1; a length cannot be negative",
+            ),
+            (
+                "audio",
+                serde_json::json!({"duration": past_range}),
+                "more seconds than Telegram takes",
+            ),
+        ];
+        for (kind, measures, words) in cases {
+            let err = refusal(measured("/nope/a", kind, measures));
+            assert!(err.contains(words), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_message_carries_videos_or_audio_files_of_one_kind_alone() {
+        let dir = TempDir::new().unwrap();
+        let path = file_at(&dir, "a.mp4");
+        for kind in ["video", "audio"] {
+            let files = validate_files(Some(&[entry(&path, Some(kind)), entry(&path, Some(kind))]))
+                .unwrap();
+            assert_eq!(files.len(), 2);
+
+            for other in ["photo", "file", "video", "audio"] {
+                if other == kind {
+                    continue;
+                }
+                let err = validate_files(Some(&[
+                    entry("/nope/a", Some(kind)),
+                    entry("/nope/b", Some(other)),
+                ]))
+                .unwrap_err()
+                .to_string();
+                assert!(
+                    err.contains(&format!(
+                        "mixes kind `{kind}` (files[0]) with kind `{other}` (files[1])"
+                    )),
+                    "{err}"
+                );
+            }
         }
     }
 

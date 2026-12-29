@@ -28,8 +28,9 @@ GitHub issues moved here as `tg-gh<N>`, keeping their numbers). Storage, the Dol
 - `error.rs` - Custom error types using thiserror; use `TgError` variants and `Result<T>` alias
 - `client.rs` - TDLib client wrapper with `TelegramClient` trait for mocking
 - `media.rs` - `send`'s attachments: the `SendFile` wire mirror, the validated `MediaFile` with its
-  `Presentation` (a photo's dimensions, a voice note's length and waveform, nothing for a
-  document), the one validator both go through, and the voice note's 5-bit waveform packing
+  `Presentation` (a photo's dimensions, a video's or an audio file's measures where known, a voice
+  note's length and waveform, nothing for a document), the one validator both go through, and the
+  voice note's 5-bit waveform packing
 - `media_send.rs` - What a media send comes to once TDLib has the files: `MediaSend`, the wait for
   Telegram's confirmations without a client, how long it lasts, and the per-file record
 - `marks.rs` - A message's formatting as `marks`: TDLib's entities turned into the five kinds a
