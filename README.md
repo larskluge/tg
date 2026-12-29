@@ -324,11 +324,11 @@ to the pre-`files` contract, so a caller that never attaches anything needs no c
 ```json
 {"id": "1", "cmd": "send", "args": {
   "to": "@someone",
-  "message": "Q3 numbers attached",
+  "message": "The terrace at noon",
   "parse_mode": "HTML",
   "files": [
-    {"path": "/outbox/42/0/Q3 report.pdf", "kind": "file"},
-    {"path": "/outbox/42/1/chart.png", "kind": "photo", "width": 1024, "height": 768}
+    {"path": "/outbox/42/0/terrace.jpg", "kind": "photo", "width": 1024, "height": 768},
+    {"path": "/outbox/42/1/terrace.mp4", "kind": "video"}
   ]
 }}
 ```
@@ -359,8 +359,9 @@ Refused in-band, with nothing sent, before any Telegram lookup:
 - `files` present but empty (omit the key instead)
 - more than 10 entries (`a Telegram album carries at most 10`)
 - an unknown `kind`
-- kinds mixed in one request (`mixes kind`) — the files of one message are all of one kind, so
-  there is no single message to send; split it into two
+- kinds mixed in one request (`mixes kind`), but for photos beside videos, which go as one album
+  (since 0.30.0): the files of one message are otherwise all of one kind, so there is no single
+  message to send; split it into two
 - a relative path, a missing file, a directory, or a file the daemon cannot open
 - a file over 2,097,152,000 bytes, the most Telegram takes from an account without Premium (since
   0.28.0)
@@ -469,7 +470,8 @@ delivers nothing, so no capability probe is needed.
 
 `"kind": "video"` sends the file as a Telegram **video** (`inputMessageVideo`), played in the chat,
 and `"kind": "audio"` as an **audio track** (`inputMessageAudio`), in place of a document to
-download. 1-10 of one kind go as one album, the caption on the first:
+download. 1-10 of one kind go as one album, the caption on the first, and so do videos and photos
+together (since 0.30.0; an older daemon refuses those, having sent nothing: `mixes kind`):
 
 ```json
 {"id": "1", "cmd": "send", "args": {

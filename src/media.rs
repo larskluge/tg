@@ -6,11 +6,10 @@
 //! filename or a MIME type** — the recipient is shown the basename of the local
 //! path — so the caller is responsible for materialising each file under the
 //! name it should arrive as, and `tg` renames nothing. Second, the files of one
-//! message are all of one kind: Telegram puts no document and no audio file in an
-//! album with anything else, so a request that mixes kinds is refused rather than
-//! silently split into two messages (a photo beside a video, which Telegram could
-//! group, is refused with the rest). A voice note goes in no album at all, so it is
-//! always the request's one file.
+//! message are photos and videos, or all of one kind: Telegram puts no document and
+//! no audio file in an album with anything else, so a request that mixes those is
+//! refused rather than silently split into two messages. A voice note goes in no
+//! album at all, so it is always the request's one file.
 
 use std::path::{Path, PathBuf};
 
@@ -111,6 +110,14 @@ impl MediaKind {
             Self::File => "file",
             Self::Voice => "voice",
         }
+    }
+
+    /// Whether Telegram groups a file of this kind with one of `other` in an
+    /// album: photos and videos with each other, documents and audio files with
+    /// their own kind alone.
+    fn groups_with(self, other: Self) -> bool {
+        let is_visual = |kind| matches!(kind, Self::Photo | Self::Video);
+        self == other || (is_visual(self) && is_visual(other))
     }
 }
 
@@ -268,10 +275,10 @@ pub fn validate_files(files: Option<&[SendFile]>) -> Result<Vec<MediaFile>> {
     check_voice_alone(&kinds)?;
 
     if let Some(kind) = kinds.first()
-        && let Some(other) = kinds.iter().position(|k| k != kind)
+        && let Some(other) = kinds.iter().position(|k| !kind.groups_with(*k))
     {
         return Err(TgError::Other(format!(
-            "send: files mixes kind `{}` (files[0]) with kind `{}` (files[{other}]); the files of one message are all of one kind — split it into two sends",
+            "send: files mixes kind `{}` (files[0]) with kind `{}` (files[{other}]); the files of one message are photos and videos, or all of one kind — split it into two sends",
             kind.as_str(),
             kinds[other].as_str()
         )));
@@ -908,24 +915,27 @@ mod tests {
     }
 
     #[test]
-    fn a_message_carries_videos_or_audio_files_of_one_kind_alone() {
+    fn a_message_carries_photos_and_videos_or_files_of_one_kind() {
         let dir = TempDir::new().unwrap();
         let path = file_at(&dir, "a.mp4");
-        for kind in ["video", "audio"] {
-            let files = validate_files(Some(&[entry(&path, Some(kind)), entry(&path, Some(kind))]))
-                .unwrap();
-            assert_eq!(files.len(), 2);
-
-            for other in ["photo", "file", "video", "audio"] {
-                if other == kind {
+        for kind in ["photo", "video", "audio", "file"] {
+            for other in ["photo", "video", "audio", "file"] {
+                let taken = validate_files(Some(&[
+                    entry(&path, Some(kind)),
+                    entry(&path, Some(other)),
+                    entry(&path, Some(kind)),
+                ]));
+                if kind == other || matches!((kind, other), ("photo", "video") | ("video", "photo"))
+                {
+                    let kinds: Vec<_> = taken
+                        .unwrap()
+                        .iter()
+                        .map(|f| f.presentation.kind().as_str())
+                        .collect();
+                    assert_eq!(kinds, [kind, other, kind], "each keeps its own kind");
                     continue;
                 }
-                let err = validate_files(Some(&[
-                    entry("/nope/a", Some(kind)),
-                    entry("/nope/b", Some(other)),
-                ]))
-                .unwrap_err()
-                .to_string();
+                let err = taken.unwrap_err().to_string();
                 assert!(
                     err.contains(&format!(
                         "mixes kind `{kind}` (files[0]) with kind `{other}` (files[1])"
@@ -934,6 +944,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_file_behind_a_photo_and_a_video_is_the_one_refused() {
+        let err = validate_files(Some(&[
+            entry("/nope/a.jpg", Some("photo")),
+            entry("/nope/b.mp4", Some("video")),
+            entry("/nope/c.pdf", None),
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("mixes kind `photo` (files[0]) with kind `file` (files[2])"),
+            "{err}"
+        );
     }
 
     #[test]

@@ -69,9 +69,9 @@ told about. Facts worth not re-deriving:
   `tg` renames nothing and cannot. `disable_content_type_detection: true` on documents is what
   stops Telegram re-reading a `kind: file` and showing it as a photo — the caller's `kind` decides
   how the message looks, so it must not be re-derived from the bytes.
-- **The files of one request are all of one kind.** TDLib puts a document or an audio file in an
-  album with its own kind alone (`is_homogenous_media_group_content`); it would group a photo with a
-  video, and `tg` refuses that mix with the rest. A mixed request is refused rather than split into
+- **The files of one request are photos and videos, or all of one kind.** TDLib puts a document or an
+  audio file in an album with its own kind alone (`is_homogenous_media_group_content`) and groups a
+  photo with a video (`MediaKind::groups_with`). Any other mix is refused rather than split into
   two messages: one socket request is one Telegram message, which is what makes a caller's retry
   safe.
 - **The media path's confirmation semantics are NOT the text path's**, and that is the point.
